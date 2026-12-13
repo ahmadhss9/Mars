@@ -1,0 +1,21 @@
+# Ada Notch upstream review
+
+The Phase 1 reference is Ada 0.2.0 at commit `12e4819fec541c10c86103fff6c9e8aefe0d22a9`. The clone lives outside the MARS repository so it can be built independently. [Pinned Ada source](https://github.com/Yemresalcan/ada-notch/tree/12e4819fec541c10c86103fff6c9e8aefe0d22a9)
+
+## Architecture and reuse
+
+| Area | What Ada provides | What MARS needs |
+| --- | --- | --- |
+| Windows shell | `src/main.rs` initializes OLE and per-monitor DPI awareness, enforces one instance per Windows session, and starts the Win32 message loop in `src/shell.rs`. | Give MARS its own application identity and let a second launch activate the first instance's dashboard. |
+| Island and rendering | The topmost Win32 popup uses a shaped input region, spring animation, a DirectComposition swap chain, Direct2D drawing, DirectWrite text, and WIC images. Ada expands on hover, supports a pinned panel, selects one monitor with a primary fallback, reacts to DPI and display changes, and checks for fullscreen and presentation states. The three background modes vary tint and alpha. | Retain the renderer and placement logic. Add click, outside-click and Escape behavior, configurable geometry and visibility, and a solid plus translucent appearance with blur only where supported. |
+| Media | An `ada-core` page uses GSMTC for the current Windows session. It reads source ID, track, artist, album, playback state, timeline and thumbnail. It renders an artwork or glyph fallback and activity bars in the collapsed view, and adds controls, progress and optional LRCLIB lyrics in the panel. | Share media state across the island and dashboard. Enumerate and select sessions, resolve app names/icons, gate transport controls by advertised capabilities, and add seeking, stop, shuffle and repeat when supported. |
+| Background and tray | The island and workers run in one process. The tray supports expansion, monitor and background menus, a per-user `HKCU` Run toggle and Exit. It re-registers the icon on Explorer's `TaskbarCreated` message. | Add a separate dashboard window on the same runtime, open/settings and island visibility actions, close-to-tray, widget pause, and a minimized launch option. |
+| Settings and widgets | `ada-core` provides `Page`, a feature registry, a worker-to-UI message bridge and plain-text storage under `%APPDATA%\Ada`. Cache and shelf data use `%LOCALAPPDATA%\Ada`. Disabled pages are skipped at construction and unchanged pages survive settings reloads. Existing pages include focus, weather, CPU/RAM, calendar, clipboard and reminders. The shell also has battery and clock display code. | Reuse the settings and widget foundations. Add typed defaults and validation, independently configurable widgets, ordering and pause, backup/restore, and one settings model for both windows. |
+| Build and packaging | The app and `ada-core` are Rust 2021 crates. The dependency set is built around `windows` and `windows-core` 0.58 plus `serde_json`. HTML, CSS and JavaScript serve the project website. Python and PowerShell support packaging, and the Inno Setup script produces the per-user installer. | Keep the native stack and preserve Apache-2.0 and third-party attribution. Give MARS its own installer identity, icons and release workflow. |
+
+## Technical constraints
+
+- GSMTC refreshes on manager and session events and also every second. Subscription changes are keyed by app ID, and artwork tracking is keyed by title and artist. Session selection needs a key that distinguishes separate sessions from the same app, and artwork caching should be bounded and scoped to the relevant media identity.
+- The progress view uses Windows' reported timeline. Some sessions expose no duration or omit controls. The MARS UI should surface capabilities as reported by each session and use fallbacks for missing metadata.
+- The island can stop scheduling animation frames when settled. The shell still has periodic status and mascot timers, and enabled pages can have workers of their own. MARS should measure process resource use on a Release build with concrete settings and activity before changing those schedules.
+- The upstream installer declares a Windows 10 version 1903 floor. MARS needs separate Windows 10 and 11 runtime and installer checks, especially for extended visual effects and optional Windows services.
