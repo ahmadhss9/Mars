@@ -6,6 +6,8 @@ use ada_core::store::{self, SETTINGS_FILE};
 
 pub const BACKGROUND_KEY: &str = "background";
 pub const CARDS_KEY: &str = "overview_cards";
+pub const WIDGET_ORDER: &str = "widget_order";
+pub const PRIVACY_WIDGETS: [&str; 3] = ["clipboard", "notifications", "privacy"];
 
 const MASCOT: Flag = Flag { label: "Mascot", key: "mascot", default_on: true };
 const MINIMAL: Flag = Flag { label: "Minimal notch", key: "minimal", default_on: false };
@@ -24,11 +26,15 @@ const START_MINIMIZED: Flag = Flag { label: "Start minimized at sign-in", key: "
 const RUN_BACKGROUND: Flag = Flag { label: "Run in background", key: "run_background", default_on: true };
 const CLOSE_TO_TRAY: Flag = Flag { label: "Close to tray", key: "close_to_tray", default_on: true };
 const SHOW_TRAY: Flag = Flag { label: "Show tray icon", key: "show_tray", default_on: true };
+const PAUSE_WIDGETS: Flag = Flag { label: "Pause optional widgets", key: "pause_widgets", default_on: false };
+const ISLAND_CLOCK: Flag = Flag { label: "Island clock and date", key: "island_clock", default_on: true };
+const ISLAND_BATTERY: Flag = Flag { label: "Island battery status", key: "island_battery", default_on: true };
 
 pub const FLAGS: &[Flag] = &[
     EXPAND_ON_HOVER, ALWAYS_ON_TOP, HIDE_IN_FULLSCREEN, MASCOT, MINIMAL, DESKTOP_CLOCK,
     HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES, GLASS_EFFECTS, ACCENT_GLOW, REDUCE_MOTION,
     ISLAND_ENABLED, SHOW_ON_LAUNCH, START_MINIMIZED, RUN_BACKGROUND, CLOSE_TO_TRAY, SHOW_TRAY,
+    PAUSE_WIDGETS, ISLAND_CLOCK, ISLAND_BATTERY,
 ];
 
 pub const CHOICES: &[Choice] = &[
@@ -173,6 +179,10 @@ pub struct Settings {
     pub hide_in_fullscreen: bool,
     pub geometry: IslandGeometry,
     pub runtime: Runtime,
+    pub widgets_paused: bool,
+    pub island_clock: bool,
+    pub island_battery: bool,
+    pub widget_order: Vec<&'static str>,
     pub appearance: Appearance,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
@@ -230,6 +240,10 @@ impl Settings {
             runtime: Runtime { island_enabled: flag(ISLAND_ENABLED), show_on_launch: flag(SHOW_ON_LAUNCH),
                 start_minimized: flag(START_MINIMIZED), background: flag(RUN_BACKGROUND),
                 close_to_tray: flag(CLOSE_TO_TRAY), show_tray: flag(SHOW_TRAY) },
+            widgets_paused: flag(PAUSE_WIDGETS),
+            island_clock: flag(ISLAND_CLOCK),
+            island_battery: flag(ISLAND_BATTERY),
+            widget_order: ordered_widgets(values),
             geometry: IslandGeometry {
                 position: match values.get("island_position").map(String::as_str) {
                     Some("left") => Position::Left,
@@ -252,11 +266,44 @@ impl Settings {
                 opacity: number("glass_opacity", 45, 100),
             },
             background: values.get(BACKGROUND_KEY).and_then(|value| Background::ALL.into_iter().find(|bg| bg.key() == value)),
-            disabled: list(pages::DISABLED_KEY).unwrap_or_default(),
+            disabled: disabled_features(values),
             overview_cards: list(CARDS_KEY),
             monitor: values.get("monitor").cloned(),
         }
     }
+}
+
+pub fn ordered_widgets(values: &BTreeMap<String, String>) -> Vec<&'static str> {
+    let mut order = Vec::new();
+    let saved = values.get(WIDGET_ORDER).map(String::as_str).unwrap_or_default();
+    let widgets = pages::ALL_FEATURES.iter().filter(|feature| feature.id != "media");
+    for id in saved.split(',').map(str::trim) {
+        if let Some(feature) = widgets.clone().find(|feature| feature.id == id) {
+            if !order.contains(&feature.id) { order.push(feature.id); }
+        }
+    }
+    for feature in widgets { if !order.contains(&feature.id) { order.push(feature.id); } }
+    order
+}
+
+pub fn disabled_features(values: &BTreeMap<String, String>) -> Vec<String> {
+    let mut disabled: Vec<_> = values.get(pages::DISABLED_KEY).map(String::as_str).unwrap_or_default()
+        .split(',').map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect();
+    if !values.contains_key("widget_privacy_configured") {
+        for id in PRIVACY_WIDGETS {
+            if !disabled.iter().any(|key| key == id) { disabled.push(id.into()); }
+        }
+    }
+    disabled
+}
+
+pub fn initialize_privacy() {
+    if store::read_kv(SETTINGS_FILE).contains_key("widget_privacy_configured") { return; }
+    let _ = store::update_kv(SETTINGS_FILE, |values| {
+        let disabled = disabled_features(values);
+        values.insert(pages::DISABLED_KEY.into(), disabled.join(","));
+        values.insert("widget_privacy_configured".into(), "1".into());
+    });
 }
 
 pub fn set(key: &str, value: &str) -> io::Result<()> {
@@ -281,7 +328,7 @@ mod tests {
         ]);
         let settings = Settings::from_map(&values);
         assert_eq!(settings.background, Some(Background::Glass));
-        assert_eq!(settings.disabled, ["weather", "shelf"]);
+        assert_eq!(&settings.disabled[..2], ["weather", "shelf"]);
         assert!(settings.minimal);
         assert!(!settings.mascot);
         assert_eq!(settings.overview_cards, Some(vec!["-".into()]));
@@ -295,7 +342,7 @@ mod tests {
         assert!(settings.check_for_updates);
         assert!(settings.hide_from_capture);
         assert!(!settings.desktop_clock);
-        assert!(settings.disabled.is_empty());
+        assert_eq!(settings.disabled, PRIVACY_WIDGETS);
         assert_eq!(settings.background.unwrap_or(Background::DEFAULT), Background::Translucent);
         assert!(settings.overview_cards.is_none());
         assert_eq!(settings.geometry, IslandGeometry::default());
@@ -313,5 +360,14 @@ mod tests {
         assert_eq!(Settings::from_map(&values).geometry, IslandGeometry {
             position: Position::Right, top_margin: 24, width: Some(360), height: Some(24),
         });
+    }
+
+    #[test]
+    fn widget_order_ignores_unknown_ids_and_avoids_duplicates() {
+        let values = BTreeMap::from([(WIDGET_ORDER.into(), "weather,unknown,media,weather,focus".into())]);
+        let order = ordered_widgets(&values);
+        assert_eq!(&order[..2], ["weather", "focus"]);
+        assert_eq!(order.len(), pages::ALL_FEATURES.len() - 1);
+        assert!(!order.contains(&"media"));
     }
 }

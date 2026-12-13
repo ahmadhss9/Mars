@@ -1,7 +1,7 @@
 //! Current weather and short-term hourly forecast for the IP-detected location.
 
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -146,12 +146,14 @@ fn draw_weather_icon(ctx: &mut DrawCtx, r: Rect, code: &str, size: f32) {
     ctx.image(weather_icon_bytes(code), square, 1.0);
 }
 
+#[derive(Clone)]
 struct Location {
     city: String,
     latitude: f64,
     longitude: f64,
 }
 
+#[derive(Clone)]
 struct HourForecast {
     hour: String,
     temp: f32,
@@ -346,6 +348,7 @@ fn draw_summary_anim(ctx: &mut DrawCtx, band: Rect, anim: SummaryAnim, t: f32) {
     ctx.pop_clip();
 }
 
+#[derive(Clone)]
 struct Weather {
     city: String,
     temp: f32,
@@ -366,6 +369,7 @@ enum State {
 
 pub struct WeatherPage {
     rx: Receiver<Result<Weather, String>>,
+    _stop: Sender<()>,
     state: State,
     offline: bool,
     alert: Option<Alert>,
@@ -376,19 +380,35 @@ pub struct WeatherPage {
 impl WeatherPage {
     pub fn new(waker: Waker) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
         worker::spawn("weather", move || {
-            let mut location: Option<Location> = None;
+            static CACHE: OnceLock<Mutex<Option<(Location, Weather)>>> = OnceLock::new();
+            let cache = CACHE.get_or_init(|| Mutex::new(None));
+            let cached = cache.lock().ok().and_then(|entry| entry.clone());
+            let mut location = cached.as_ref().map(|(loc, _)| loc.clone());
+            if let Some((_, weather)) = cached {
+                let age = weather.fetched_at.elapsed();
+                if age < REFRESH_INTERVAL {
+                    if tx.send(Ok(weather)).is_err() { return; }
+                    waker.wake();
+                    if stopped.recv_timeout(REFRESH_INTERVAL - age) != Err(RecvTimeoutError::Timeout) { return; }
+                }
+            }
             loop {
+                if stopped.try_recv() != Err(mpsc::TryRecvError::Empty) { break; }
                 let res = fetch_weather(&mut location);
                 let ok = res.is_ok();
+                if let (Ok(weather), Some(loc), Ok(mut entry)) = (&res, &location, cache.lock()) {
+                    *entry = Some((loc.clone(), weather.clone()));
+                }
                 if tx.send(res).is_err() {
                     break;
                 }
                 waker.wake();
-                thread::sleep(if ok { REFRESH_INTERVAL } else { RETRY_INTERVAL });
+                if stopped.recv_timeout(if ok { REFRESH_INTERVAL } else { RETRY_INTERVAL }) != Err(RecvTimeoutError::Timeout) { break; }
             }
         });
-        Self { rx, state: State::Locating, offline: false, alert: None, dismissed: Vec::new(), epoch: Instant::now() }
+        Self { rx, _stop: stop, state: State::Locating, offline: false, alert: None, dismissed: Vec::new(), epoch: Instant::now() }
     }
 
     fn update_alert(&mut self) -> bool {
@@ -1030,6 +1050,7 @@ mod tests {
         current.temp = 36.0;
         let mut page = WeatherPage {
             rx,
+            _stop: mpsc::channel().0,
             state: State::Ready(Weather {
                 city: String::new(), temp: 20.0, feels_like: 20.0, symbol: String::new(),
                 high: 20.0, low: 20.0, hourly: Vec::new(), fetched_at: Instant::now(),
@@ -1069,6 +1090,7 @@ mod tests {
         current.wind = 15.0;
         let mut page = WeatherPage {
             rx,
+            _stop: mpsc::channel().0,
             state: State::Ready(Weather {
                 city: String::new(), temp: 20.0, feels_like: 20.0, symbol: String::new(),
                 high: 20.0, low: 20.0, hourly: Vec::new(),
@@ -1095,6 +1117,7 @@ mod tests {
         current.wind = 15.0;
         let mut page = WeatherPage {
             rx,
+            _stop: mpsc::channel().0,
             state: State::Ready(Weather {
                 city: String::new(), temp: 20.0, feels_like: 20.0, symbol: String::new(),
                 high: 20.0, low: 20.0, hourly: Vec::new(), fetched_at: Instant::now(),
@@ -1193,6 +1216,7 @@ mod tests {
         let (_, rx) = mpsc::channel();
         let mut page = WeatherPage {
             rx,
+            _stop: mpsc::channel().0,
             state: State::Locating,
             offline: false,
             alert: None,

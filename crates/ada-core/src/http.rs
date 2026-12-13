@@ -6,12 +6,17 @@ use windows::Foundation::Uri;
 use windows::Storage::Streams::DataReader;
 use windows::Web::Http::HttpClient;
 
-pub fn get_string(url: &str) -> Result<String> {
+fn client() -> Result<HttpClient> {
     let client = HttpClient::new()?;
     client
         .DefaultRequestHeaders()?
         .UserAgent()?
-        .TryParseAdd(&HSTRING::from("Ada/0.1 (Windows)"))?;
+        .TryParseAdd(&HSTRING::from("MARS (https://github.com/ahmadhss9/Mars)"))?;
+    Ok(client)
+}
+
+pub fn get_string(url: &str) -> Result<String> {
+    let client = client()?;
     let uri = Uri::CreateUri(&HSTRING::from(url))?;
     let body = client.GetStringAsync(&uri)?.get()?;
     Ok(body.to_string_lossy())
@@ -23,11 +28,7 @@ pub fn get_bytes(url: &str) -> std::result::Result<Vec<u8>, String> {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
-    let client = HttpClient::new()?;
-    client
-        .DefaultRequestHeaders()?
-        .UserAgent()?
-        .TryParseAdd(&HSTRING::from("Ada/0.1 (Windows)"))?;
+    let client = client()?;
     let uri = Uri::CreateUri(&HSTRING::from(url))?;
     let buffer = client.GetBufferAsync(&uri)?.get()?;
     let reader = DataReader::FromBuffer(&buffer)?;

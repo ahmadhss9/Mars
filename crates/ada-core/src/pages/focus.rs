@@ -302,6 +302,12 @@ impl FocusPage {
 }
 
 impl Page for FocusPage {
+    fn suspend(&mut self) -> bool {
+        if let State::Running { phase, ends_at } = self.state {
+            self.state = State::Paused { phase, remaining: ends_at.saturating_duration_since(Instant::now()) };
+        }
+        true
+    }
     fn title(&self) -> String {
         "Focus".to_string()
     }

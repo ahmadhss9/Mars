@@ -29,6 +29,7 @@ fn main() -> Result<()> {
             }
             return CloseHandle(mutex);
         }
+        settings::initialize_privacy();
         // OLE (STA) on the UI thread: needed for drag-and-drop with the shelf.
         let result = OleInitialize(None).and_then(|()| {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

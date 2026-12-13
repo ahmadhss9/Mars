@@ -62,6 +62,9 @@ pub trait Page {
 
     fn now_playing(&self) -> Option<String> { None }
 
+    /// Suspend a page that can retain live state without a worker.
+    fn suspend(&mut self) -> bool { false }
+
     /// Drains background results. Return true if a redraw is needed.
     fn poll(&mut self) -> bool {
         false

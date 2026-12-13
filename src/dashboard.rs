@@ -22,6 +22,7 @@ const X: i32 = RAIL + 34;
 const NAV: u16 = 100;
 const CONTROL: u16 = 300;
 const STATUS: u16 = 298;
+const WIDGET_LIST: u16 = 282;
 const BG: COLORREF = COLORREF(0x00f7f6f4);
 const INK: COLORREF = COLORREF(0x00251d1b);
 const MUTED: COLORREF = COLORREF(0x00695e58);
@@ -50,13 +51,14 @@ pub struct Status {
     pub island: bool,
     pub media: String,
     pub widgets: usize,
+    pub widgets_paused: bool,
     pub startup: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Flag(&'static str), Feature(&'static str), Choice(pages::Choice),
-    ApplyMedia, VisitProject, ApplyStartup, Navigate(Panel), ToggleIsland,
+    ApplyMedia, VisitProject, ApplyStartup, Navigate(Panel), ToggleIsland, MoveWidget(isize),
 }
 
 #[derive(Clone, Copy)]
@@ -277,10 +279,29 @@ impl Window {
                 self.button("Apply media settings", Action::ApplyMedia, &mut y);
             }
             Panel::Widgets => {
-                for feature in pages::ALL_FEATURES.iter().filter(|feature| feature.id != "media") {
+                for key in ["pause_widgets", "island_clock", "island_battery", "desktopclock"] { self.flag(key, &values, &mut y); }
+                self.label("Island page order", [X, y + 5, 300, 26], Style::Heading);
+                y += 45;
+                let order = settings::ordered_widgets(&values);
+                let features = pages::features(&order);
+                let list = self.child(WIDGET_LIST, w!("LISTBOX"), "", WS_TABSTOP | WS_BORDER | WS_VSCROLL,
+                    [X, y, 287, 125], Style::Normal, None);
+                for feature in &features {
+                    let name = HSTRING::from(feature.label);
+                    unsafe { SendMessageW(list.hwnd, LB_ADDSTRING, WPARAM(0), LPARAM(name.as_ptr() as isize)); }
+                }
+                unsafe { SendMessageW(list.hwnd, LB_SETCURSEL, WPARAM(0), LPARAM(0)); }
+                self.body.push(list);
+                for (offset, label, action) in [(0, "Move up", -1), (45, "Move down", 1)] {
+                    self.body.push(self.child(CONTROL + self.body.len() as u16, w!("BUTTON"), label, WS_TABSTOP,
+                        [X + 308, y + offset, 118, 34], Style::Normal, Some(Action::MoveWidget(action))));
+                }
+                y += 149;
+                self.label("Enabled widget pages", [X, y, 310, 30], Style::Heading);
+                y += 45;
+                for feature in &features {
                     self.check(feature.label, Action::Feature(feature.id), is_enabled(&values, feature.id), &mut y);
                 }
-                self.flag("desktopclock", &values, &mut y);
             }
             Panel::Appearance => {
                 for key in ["background", "island_accent", "glass_opacity"] { self.pick(key, &values, &mut y); }
@@ -391,6 +412,25 @@ impl Window {
                 unsafe { let _ = PostMessageW(self.shell, crate::shell::WM_TOGGLE_ISLAND, WPARAM(0), LPARAM(0)); }
                 return;
             }
+            Action::MoveWidget(delta) => {
+                let Some(item) = self.body.iter().find(|item| item.id == WIDGET_LIST) else { return };
+                let index = unsafe { SendMessageW(item.hwnd, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                let mut order = settings::ordered_widgets(&store::read_kv(store::SETTINGS_FILE));
+                let next = index + delta;
+                if index < 0 || next < 0 || next as usize >= order.len() { return; }
+                order.swap(index as usize, next as usize);
+                let saved = settings::set(settings::WIDGET_ORDER, &order.join(","));
+                if saved.is_ok() {
+                    let scroll = self.scroll;
+                    self.open_panel(Panel::Widgets);
+                    self.scroll = scroll;
+                    self.layout();
+                    if let Some(item) = self.body.iter().find(|item| item.id == WIDGET_LIST) {
+                        unsafe { SendMessageW(item.hwnd, LB_SETCURSEL, WPARAM(next as usize), LPARAM(0)); }
+                    }
+                }
+                saved
+            }
             _ => return,
         };
         match outcome {
@@ -411,7 +451,7 @@ impl Window {
             Panel::Overview => {
                 let labels = [if self.status.island { "Visible" } else { "Hidden" }.into(),
                     if self.status.media.is_empty() { "Nothing playing".into() } else { self.status.media.clone() },
-                    format!("{} enabled", self.status.widgets),
+                    if self.status.widgets_paused { "Paused".into() } else { format!("{} enabled", self.status.widgets) },
                     if self.status.startup { "Starts with Windows" } else { "Manual launch" }.into()];
                 for (index, label) in labels.iter().enumerate() {
                     if let Some(control) = self.body.get(2 + index * 2) { set_text(control.hwnd, label); }
@@ -550,14 +590,15 @@ fn flag_on(settings: &BTreeMap<String, String>, key: &str, default: bool) -> boo
 }
 
 fn is_enabled(values: &BTreeMap<String, String>, feature: &str) -> bool {
-    !values.get(pages::DISABLED_KEY).is_some_and(|list| list.split(',').any(|id| id.trim() == feature))
+    !settings::disabled_features(values).iter().any(|id| id == feature)
 }
 
 fn set_feature(feature: &str, enabled: bool) -> io::Result<()> {
     store::update_kv(store::SETTINGS_FILE, |settings| {
-        let mut disabled: Vec<_> = settings.get(pages::DISABLED_KEY).map(String::as_str).unwrap_or_default()
-            .split(',').map(str::trim).filter(|id| !id.is_empty() && *id != feature).collect();
-        if !enabled { disabled.push(feature); }
+        let mut disabled = settings::disabled_features(settings);
+        disabled.retain(|id| id != feature);
+        if !enabled { disabled.push(feature.into()); }
+        settings.insert("widget_privacy_configured".into(), "1".into());
         settings.insert(pages::DISABLED_KEY.into(), disabled.join(","));
     })
 }

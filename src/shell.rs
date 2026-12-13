@@ -61,6 +61,7 @@ const MENU_OPEN: usize = 4_001;
 const MENU_SETTINGS: usize = 4_002;
 const MENU_VISIBILITY: usize = 4_003;
 const MENU_ISLAND_ENABLED: usize = 4_004;
+const MENU_WIDGETS: usize = 4_005;
 /// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
 const HOTKEY_NEXT: i32 = 1;
 const HOTKEY_PREV: i32 = 2;
@@ -101,6 +102,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+#[derive(Default)]
 struct Battery {
     percent: Option<u8>,
     plugged: bool,
@@ -256,6 +258,11 @@ struct App {
     updates_enabled: bool,
     update_countdown: u32,
     disabled: Vec<String>,
+    widget_order: Vec<&'static str>,
+    widgets_paused: bool,
+    island_clock: bool,
+    island_battery: bool,
+    suspended_widgets: Vec<(&'static str, Box<dyn Page>)>,
     /// Index of the page whose live activity the collapsed notch shows.
     activity: Option<usize>,
     peeks: VecDeque<Peek>,
@@ -430,7 +437,8 @@ impl App {
     fn on_commands(&mut self) {
         for cmd in worker::drain_commands() {
             match cmd {
-                ShellCmd::Peek(p) => self.peeks.push_back(p),
+                ShellCmd::Peek(p) if !self.widgets_paused => self.peeks.push_back(p),
+                ShellCmd::Peek(_) => {}
                 ShellCmd::ReloadSettings => self.reload_settings(),
             }
         }
@@ -453,6 +461,18 @@ impl App {
         if first_load { self.manual_hidden = !settings.runtime.show_on_launch; }
         if !self.runtime.island_enabled && settings.runtime.island_enabled { self.manual_hidden = false; }
         self.runtime = settings.runtime;
+        let widgets_changed = self.widget_order != settings.widget_order || self.widgets_paused != settings.widgets_paused;
+        self.widget_order = settings.widget_order;
+        if settings.widgets_paused && !self.widgets_paused {
+            self.peeks.clear();
+            self.peek = None;
+            self.peek_display = None;
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_PEEK); }
+        }
+        self.widgets_paused = settings.widgets_paused;
+        self.island_clock = settings.island_clock && !self.widgets_paused;
+        self.island_battery = settings.island_battery && !self.widgets_paused;
+        if self.island_battery { self.battery = read_battery(); }
         self.monitor = settings.monitor;
         self.always_on_top = settings.always_on_top;
         self.hide_in_fullscreen = settings.hide_in_fullscreen;
@@ -461,9 +481,10 @@ impl App {
         self.background_preview = None;
         self.picker_open = false;
         self.overview_cards = settings.overview_cards;
-        if settings.desktop_clock && self.desktop_clock.is_none() {
+        let show_desktop_clock = settings.desktop_clock && !self.widgets_paused;
+        if show_desktop_clock && self.desktop_clock.is_none() {
             self.desktop_clock = DesktopClock::new().ok();
-        } else if !settings.desktop_clock {
+        } else if !show_desktop_clock {
             self.desktop_clock = None;
         }
         unsafe {
@@ -475,13 +496,31 @@ impl App {
                 let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
             }
         }
-        if settings.disabled != self.disabled || first_load {
+        if settings.disabled != self.disabled || first_load || widgets_changed {
             let current_id = self.page_ids.get(self.current).copied();
             self.disabled = settings.disabled;
             let off = self.disabled.clone();
-            let old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
+            let mut old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
+            self.suspended_widgets.retain(|(id, _)| !off.iter().any(|value| value == id));
+            if self.widgets_paused {
+                let mut kept = Vec::new();
+                for (id, mut page) in old {
+                    if id == "media" || id == pages::SETTINGS_ID {
+                        kept.push((id, page));
+                    } else if !off.iter().any(|value| value == id) && page.suspend() {
+                        self.suspended_widgets.push((id, page));
+                    }
+                }
+                old = kept;
+            } else {
+                old.append(&mut self.suspended_widgets);
+            }
+            let ordered: Vec<_> = std::iter::once("media").chain(self.widget_order.iter().copied()).collect();
+            let features = pages::features(&ordered);
+            let paused = self.widgets_paused;
             let (mut ids, mut built): (Vec<_>, Vec<_>) =
-                pages::build(self.waker, pages::ALL_FEATURES, settings::FLAGS, settings::CHOICES, |id| !off.iter().any(|x| x == id), old)
+                pages::build(self.waker, &features, settings::FLAGS, settings::CHOICES,
+                    |id| (!paused || id == "media") && !off.iter().any(|x| x == id), old)
                     .into_iter()
                     .unzip();
             if built.iter().any(|p| p.card_accent().is_some()) {
@@ -521,7 +560,8 @@ impl App {
             island: self.island_visible,
             media: self.pages.iter().find_map(|page| page.now_playing()).unwrap_or_default(),
             widgets: self.page_ids.iter().filter(|id| !matches!(**id, "overview" | "media" | "settings")).count()
-                + usize::from(self.desktop_clock.is_some()),
+                + usize::from(self.desktop_clock.is_some()) + usize::from(self.island_clock) + usize::from(self.island_battery),
+            widgets_paused: self.widgets_paused,
             startup: startup_enabled(),
         });
     }
@@ -1091,6 +1131,8 @@ impl App {
         let body = self.body();
         let page_shift = self.page_shift.value;
         let battery = &self.battery;
+        let show_battery = self.island_battery;
+        let show_clock = self.island_clock;
         let current = self.current;
         let page_count = self.pages.len();
         let title = self.pages[current].title();
@@ -1140,8 +1182,8 @@ impl App {
                     }
                     ctx.fill_circle(indicator, 2.4, accent);
                     if !minimal {
-                        draw_battery(ctx, Point { x: panel.x + 18.0, y: panel.h / 2.0 }, battery);
-                        ctx.text(&clock, panel, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center));
+                        if show_battery { draw_battery(ctx, Point { x: panel.x + 18.0, y: panel.h / 2.0 }, battery); }
+                        if show_clock { ctx.text(&clock, panel, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center)); }
                     }
                 }
                 ctx.pop_clip();
@@ -1172,15 +1214,15 @@ impl App {
                 );
                 let date_style = TextStyle::new(12.5, Weight::Regular, theme::TEXT);
                 let clock_style = TextStyle::new(13.5, Weight::Bold, theme::TEXT);
-                let date_w = ctx.measure_text(&date, &date_style);
-                let clock_w = ctx.measure_text(&clock, &clock_style);
-                let group_w = 16.0 + 8.0 + date_w + 10.0 + clock_w;
+                let date_w = if show_clock { ctx.measure_text(&date, &date_style) } else { 0.0 };
+                let clock_w = if show_clock { ctx.measure_text(&clock, &clock_style) } else { 0.0 };
+                let group_w = if show_battery { 24.0 } else { 0.0 } + if show_clock { date_w + 10.0 + clock_w } else { 0.0 };
                 let mut x = header.center().x - group_w / 2.0;
-                draw_battery(ctx, Point { x: x + 8.0, y: header.h / 2.0 }, battery);
-                x += 24.0;
-                ctx.text(&date, Rect::new(x, 0.0, date_w + 2.0, header.h), date_style);
-                x += date_w + 10.0;
-                ctx.text(&clock, Rect::new(x, 0.0, clock_w + 2.0, header.h), clock_style);
+                if show_battery { draw_battery(ctx, Point { x: x + 8.0, y: header.h / 2.0 }, battery); x += 24.0; }
+                if show_clock {
+                    ctx.text(&date, Rect::new(x, 0.0, date_w + 2.0, header.h), date_style);
+                    ctx.text(&clock, Rect::new(x + date_w + 10.0, 0.0, clock_w + 2.0, header.h), clock_style);
+                }
 
                 // Overview: style (background) button at the top-right.
                 if let Some(b) = style_button {
@@ -1480,10 +1522,9 @@ impl App {
             clock.tick();
         }
         let st = unsafe { GetLocalTime() };
-        let battery = read_battery();
-        let mut redraw = st.wMinute != self.minute
-            || battery.percent != self.battery.percent
-            || battery.plugged != self.battery.plugged;
+        let battery = if self.island_battery { read_battery() } else { Battery::default() };
+        let mut redraw = (self.island_clock && st.wMinute != self.minute)
+            || (self.island_battery && (battery.percent != self.battery.percent || battery.plugged != self.battery.plugged));
         self.minute = st.wMinute;
         self.battery = battery;
         for page in &mut self.pages {
@@ -1584,7 +1625,7 @@ impl App {
     /// Polls idle time twice a second while no animation is running, so the
     /// mascot can appear after 15 s of inactivity.
     fn on_mascot_timer(&mut self) {
-        if self.appearance.reduce_motion || !self.island_visible {
+        if self.appearance.reduce_motion || !self.island_visible || self.widgets_paused {
             return;
         }
         if !self.animating && self.step_mascot() {
@@ -1603,6 +1644,8 @@ impl App {
             }
             let label = if self.runtime.island_enabled { w!("Disable Island") } else { w!("Enable Island") };
             let _ = AppendMenuW(menu, MF_STRING, MENU_ISLAND_ENABLED, label);
+            let label = if self.widgets_paused { w!("Resume Widgets") } else { w!("Pause Widgets") };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_WIDGETS, label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let available = if self.updates_enabled { update::available() } else { None };
             if let Some(update) = &available {
@@ -1665,6 +1708,7 @@ impl App {
                 MENU_ISLAND_ENABLED => {
                     self.set_setting("island_enabled", if self.runtime.island_enabled { "0" } else { "1" });
                 }
+                MENU_WIDGETS => self.set_setting("pause_widgets", if self.widgets_paused { "0" } else { "1" }),
                 MENU_UPDATE => {
                     if let Some(update) = available {
                         let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(update.url), None, None, SW_SHOWNORMAL);
@@ -2151,6 +2195,11 @@ pub fn run() -> Result<()> {
             updates_enabled: true,
             update_countdown: 10,
             disabled: Vec::new(),
+            widget_order: Vec::new(),
+            widgets_paused: false,
+            island_clock: true,
+            island_battery: true,
+            suspended_widgets: Vec::new(),
             activity: None,
             peeks: VecDeque::new(),
             peek: None,
