@@ -21,10 +21,10 @@ LANG_NEUTRAL = 0
 LANG_EN_US = 0x0409
 CODEPAGE_UNICODE = 0x04B0
 
-PRODUCT = "Ada"
-COMPANY = "Yunus Emre Salcan"
-DESCRIPTION = "Ada - Dynamic Island-style notch for Windows"
-COPYRIGHT = "Copyright 2026 Yunus Emre Salcan. Licensed under the Apache License 2.0."
+PRODUCT = "MARS"
+COMPANY = "MARS contributors"
+DESCRIPTION = "MARS - A native Windows desktop island"
+COPYRIGHT = "Based on Ada, copyright 2026 Yunus Emre Salcan. Apache License 2.0."
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.BeginUpdateResourceW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
@@ -93,9 +93,9 @@ def version_resource(major, minor, patch):
         _string("CompanyName", COMPANY),
         _string("FileDescription", DESCRIPTION),
         _string("FileVersion", f"{version}.0"),
-        _string("InternalName", "ada"),
+        _string("InternalName", "mars"),
         _string("LegalCopyright", COPYRIGHT),
-        _string("OriginalFilename", "ada.exe"),
+        _string("OriginalFilename", "mars.exe"),
         _string("ProductName", PRODUCT),
         _string("ProductVersion", version),
     ]

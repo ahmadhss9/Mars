@@ -1,12 +1,12 @@
-//! Checks GitHub for newer stable Ada releases.
+//! Checks GitHub for newer stable MARS releases.
 
 use std::sync::Mutex;
 
 use ada_core::worker::{self, Peek};
 use ada_core::{http, store, theme};
 
-const LATEST_RELEASE: &str = "https://api.github.com/repos/Yemresalcan/ada-notch/releases/latest";
-const RELEASES_PAGE: &str = "https://github.com/Yemresalcan/ada-notch/releases";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/ahmadhss9/Mars/releases/latest";
+const RELEASES_PAGE: &str = "https://github.com/ahmadhss9/Mars/releases";
 const ANNOUNCED_FILE: &str = "update.txt";
 
 #[derive(Clone)]
@@ -71,8 +71,8 @@ pub fn check_now() {
             icon: "\u{2B06}\u{FE0F}".to_string(),
             emoji: true,
             accent: theme::ACCENT,
-            title: format!("Update available: Ada {version}"),
-            body: format!("Tray menu > Download Ada {version}"),
+            title: format!("Update available: MARS {version}"),
+            body: format!("Tray menu > Download MARS {version}"),
             seconds: 8.0,
         });
     });

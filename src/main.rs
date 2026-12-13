@@ -2,21 +2,24 @@
 
 mod desktop_clock;
 mod droptarget;
+mod identity;
 mod mascot;
 mod notch_theme;
 mod shell;
 mod update;
 
-use windows::core::{w, Result};
+use windows::core::Result;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 
 fn main() -> Result<()> {
-    ada_core::store::init("Ada");
+    ada_core::store::init(identity::NAME);
     unsafe {
-        let mutex = CreateMutexW(None, true, w!("Local\\Ada.SingleInstance"))?;
+        SetCurrentProcessExplicitAppUserModelID(identity::APP_USER_MODEL_ID)?;
+        let mutex = CreateMutexW(None, true, identity::INSTANCE_MUTEX)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return CloseHandle(mutex);
         }

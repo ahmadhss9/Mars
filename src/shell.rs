@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop_clock::DesktopClock;
 use crate::droptarget::{self, DropData, DropHandler};
+use crate::identity;
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
 use crate::update;
@@ -97,7 +98,7 @@ const ADA_FLAGS: &[pages::Flag] = &[
     pages::Flag { label: "Check for updates", key: "updates", default_on: true },
 ];
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("Ada");
+const RUN_VALUE: PCWSTR = identity::NAME_WIDE;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -1410,7 +1411,7 @@ impl App {
             let Ok(menu) = CreatePopupMenu() else { return };
             let available = if self.updates_enabled { update::available() } else { None };
             if let Some(update) = &available {
-                let label = HSTRING::from(format!("Download Ada {}", update.version));
+                let label = HSTRING::from(format!("Download MARS {}", update.version));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, &label);
                 let _ = SetMenuDefaultItem(menu, MENU_UPDATE as u32, 0);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -1418,7 +1419,7 @@ impl App {
             let startup_flags = if startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, startup_flags, MENU_STARTUP, w!("Start with Windows"));
             let mascot_flags = if self.mascot_enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, mascot_flags, MENU_MASCOT, w!("Ada Mascot"));
+            let _ = AppendMenuW(menu, mascot_flags, MENU_MASCOT, w!("MARS Mascot"));
             let minimal_flags = if self.minimal { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, minimal_flags, MENU_MINIMAL, w!("Minimal notch"));
             let monitors = monitors();
@@ -1678,8 +1679,6 @@ fn startup_enabled() -> bool {
 
 fn set_startup(enable: bool) {
     unsafe {
-        // Legacy name.
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("YESDEV"));
         if enable {
             let Ok(exe) = std::env::current_exe() else { return };
             let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
@@ -1697,15 +1696,14 @@ fn set_startup(enable: bool) {
     }
 }
 
-/// The Ada icon at the system's small-icon size, built from embedded PNGs so it
-/// also works in debug builds (release builds additionally embed `ada.ico`).
+/// The MARS tray icon at the system's small-icon size, built from embedded PNGs.
 fn app_icon() -> (HICON, bool) {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON);
         let png: &[u8] = if size <= 16 {
-            include_bytes!("../assets/icon/ada_16.png")
+            include_bytes!("../assets/icon/mars_16.png")
         } else {
-            include_bytes!("../assets/icon/ada_32.png")
+            include_bytes!("../assets/icon/mars_32.png")
         };
         match CreateIconFromResourceEx(png, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) {
             Ok(icon) => (icon, true),
@@ -1726,7 +1724,7 @@ fn add_tray_icon(hwnd: HWND) {
             hIcon: icon,
             ..Default::default()
         };
-        for (dst, src) in nid.szTip.iter_mut().zip("Ada".encode_utf16()) {
+        for (dst, src) in nid.szTip.iter_mut().zip(identity::NAME.encode_utf16()) {
             *dst = src;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -1844,9 +1842,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
-/// Development aid: `ADA_OFFSET_X` shifts the notch horizontally (e.g. to run next to another instance).
+/// Development aid: `MARS_OFFSET_X` shifts the notch horizontally.
 fn dev_offset_x() -> i32 {
-    std::env::var("ADA_OFFSET_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    std::env::var("MARS_OFFSET_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 fn window_size(scale: f32) -> (i32, i32) {
@@ -1857,7 +1855,7 @@ pub fn run() -> Result<()> {
     unsafe {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let instance = GetModuleHandleW(None)?;
-        let class = w!("AdaNotch");
+        let class = identity::NOTCH_CLASS;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -1876,7 +1874,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_ACCEPTFILES,
             class,
-            w!("Ada"),
+            identity::NAME_WIDE,
             WS_POPUP,
             (screen_w - px_w) / 2 + dev_offset_x(),
             0,
@@ -1953,14 +1951,14 @@ pub fn run() -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, TIMER_TICK, 1000, None);
         SetTimer(hwnd, TIMER_MASCOT, 500, None);
-        // Development aid: `ADA_TEST_PEEK=1` shows a sample peek at startup.
-        if std::env::var_os("ADA_TEST_PEEK").is_some() {
+        // Development aid: `MARS_TEST_PEEK=1` shows a sample peek at startup.
+        if std::env::var_os("MARS_TEST_PEEK").is_some() {
             worker::peek(Peek {
                 icon: "\u{1F44B}".to_string(),
                 emoji: true,
                 accent: theme::BLUE,
                 title: "Merhaba!".to_string(),
-                body: "This is a sample peek from Ada".to_string(),
+                body: "This is a sample peek from MARS".to_string(),
                 seconds: 4.0,
             });
         }

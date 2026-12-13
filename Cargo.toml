@@ -1,7 +1,10 @@
 [package]
-name = "ada"
-version = "0.2.0"
+name = "mars"
+version = "0.1.0"
 edition = "2021"
+description = "A native Windows desktop island"
+repository = "https://github.com/ahmadhss9/Mars"
+license-file = "LICENSE"
 
 [workspace]
 members = ["crates/ada-core"]

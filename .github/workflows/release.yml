@@ -20,7 +20,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Tag v1.2.3 -> ADA_VERSION=1.2.3, and it must match Cargo.toml.
+      # Tag v1.2.3 -> MARS_VERSION=1.2.3, and it must match Cargo.toml.
       - name: Resolve and verify version
         run: |
           $version = "${{ github.ref_name }}" -replace '^v', ''
@@ -30,7 +30,7 @@ jobs:
             Write-Error "Tag version '$version' does not match Cargo.toml version '$cargoVersion'. Bump Cargo.toml or fix the tag."
             exit 1
           }
-          "ADA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "MARS_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build (release)
         run: cargo build --release --locked
@@ -38,8 +38,8 @@ jobs:
       - name: Stage exe and embed icon
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\ada.exe dist\ada.exe -Force
-          python tools/set_icon.py "$PWD\dist\ada.exe" "$PWD\assets\icon\ada.ico"
+          Copy-Item target\release\mars.exe dist\mars.exe -Force
+          python tools/set_icon.py "$PWD\dist\mars.exe" "$PWD\assets\icon\mars.ico"
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
@@ -49,12 +49,12 @@ jobs:
           # Chocolatey may install Inno Setup 6 or 7: locate ISCC.exe instead of hard-coding the path.
           $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $iscc) { throw "ISCC.exe not found" }
-          & $iscc.FullName installer\ada.iss
+          & $iscc.FullName installer\mars.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Compute checksums
         run: |
-          $files = @("dist\ada.exe") + (Get-ChildItem dist -Filter "Ada-Setup-*.exe" | ForEach-Object { $_.FullName })
+          $files = @("dist\mars.exe") + (Get-ChildItem dist -Filter "MARS-Setup-*.exe" | ForEach-Object { $_.FullName })
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLower()
             "$hash  $(Split-Path $f -Leaf)"
@@ -65,9 +65,9 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          name: Ada v${{ env.ADA_VERSION }}
+          name: MARS v${{ env.MARS_VERSION }}
           generate_release_notes: true
           files: |
-            dist/Ada-Setup-*.exe
-            dist/ada.exe
+            dist/MARS-Setup-*.exe
+            dist/mars.exe
             dist/SHA256SUMS.txt

@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use ada_core::gfx::{Align, Color, Gfx, Rect, TextStyle, Weight};
 
-const CLASS_NAME: PCWSTR = w!("AdaDesktopClock");
+const CLASS_NAME: PCWSTR = w!("MARSDesktopClock");
 const WINDOW_W: f32 = 340.0;
 const WINDOW_H: f32 = 128.0;
 const MARGIN: f32 = 48.0;
@@ -105,7 +105,7 @@ impl DesktopClock {
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE,
                 CLASS_NAME,
-                w!("Ada Desktop Clock"),
+                w!("MARS Desktop Clock"),
                 WS_POPUP,
                 x,
                 y,
@@ -212,7 +212,7 @@ fn format_date(st: &SYSTEMTIME) -> String {
 }
 
 fn is_allowed_foreground_class(class: &str) -> bool {
-    matches!(class, "WorkerW" | "Progman" | "AdaNotch")
+    matches!(class, "WorkerW" | "Progman") || crate::identity::is_notch_class(class)
 }
 
 fn should_show() -> bool {
@@ -274,7 +274,7 @@ mod tests {
     fn allows_only_desktop_and_notch_foreground_classes() {
         assert!(is_allowed_foreground_class("WorkerW"));
         assert!(is_allowed_foreground_class("Progman"));
-        assert!(is_allowed_foreground_class("AdaNotch"));
+        assert!(is_allowed_foreground_class("MARSNotch"));
         assert!(!is_allowed_foreground_class("Chrome_WidgetWin_1"));
         assert!(!is_allowed_foreground_class(""));
     }
