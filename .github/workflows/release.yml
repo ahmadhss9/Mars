@@ -74,6 +74,22 @@ jobs:
           & $iscc.FullName installer\mars.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify installer and settings preservation
+        run: |
+          $arguments = @{
+            Installer = "dist/MARS-Setup-$env:MARS_VERSION.exe"
+            Portable = 'dist/mars.exe'
+          }
+          if ($env:MARS_VERSION -eq '0.2.0') {
+            $fixture = Join-Path $env:RUNNER_TEMP 'MARS-Setup-0.1.0.exe'
+            Invoke-WebRequest -Uri 'https://github.com/ahmadhss9/Mars/releases/download/v0.1.0/MARS-Setup-0.1.0.exe' -OutFile $fixture
+            if ((Get-FileHash -LiteralPath $fixture).Hash -ne '8452c314977b34c7ea66f8e99662fdfb913343a202da45312b9f0796e57812d8') {
+              throw 'The v0.1.0 upgrade fixture has an unexpected checksum.'
+            }
+            $arguments.PreviousInstaller = $fixture
+          }
+          ./tools/test-installer.ps1 @arguments
+
       - name: Compute checksums
         run: |
           $files = @("dist\mars.exe", "dist\MARS-Setup-$env:MARS_VERSION.exe", "dist\LICENSE", "dist\NOTICE")

@@ -59,8 +59,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "ahmadhss9.MARS"; Tasks: desktopicon
 
 [Registry]
-; Autostart entry (removed on uninstall)
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MARS"; ValueData: """{app}\{#AppExe}"" --startup"; Flags: uninsdeletevalue; Tasks: startup
+; Autostart entry. Uninstall removes it only if it points to this installation.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MARS"; ValueData: """{app}\{#AppExe}"" --startup"; Tasks: startup
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
@@ -68,11 +68,21 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 [Code]
 // Settings and data are kept unless the user explicitly opts in to delete them.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  StartupCommand: string;
+  InstalledCommand: string;
 begin
-  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  if CurUninstallStep = usPostUninstall then
   begin
-    if MsgBox('Also delete MARS settings and data?', mbConfirmation,
-      MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    InstalledCommand := '"' + ExpandConstant('{app}\{#AppExe}') + '"';
+    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MARS', StartupCommand) then
+    begin
+      if (CompareText(StartupCommand, InstalledCommand) = 0) or
+         (CompareText(StartupCommand, InstalledCommand + ' --startup') = 0) then
+        RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'MARS');
+    end;
+    if (not UninstallSilent) and (MsgBox('Also delete MARS settings and data?', mbConfirmation,
+      MB_YESNO or MB_DEFBUTTON2) = IDYES) then
     begin
       DelTree(ExpandConstant('{userappdata}\MARS'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\MARS'), True, True, True);
