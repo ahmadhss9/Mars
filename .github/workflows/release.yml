@@ -80,6 +80,7 @@ jobs:
             Installer = "dist/MARS-Setup-$env:MARS_VERSION.exe"
             Portable = 'dist/mars.exe'
           }
+          ./tools/test-installer.ps1 @arguments
           if ($env:MARS_VERSION -eq '0.2.0') {
             $fixture = Join-Path $env:RUNNER_TEMP 'MARS-Setup-0.1.0.exe'
             Invoke-WebRequest -Uri 'https://github.com/ahmadhss9/Mars/releases/download/v0.1.0/MARS-Setup-0.1.0.exe' -OutFile $fixture
@@ -87,8 +88,8 @@ jobs:
               throw 'The v0.1.0 upgrade fixture has an unexpected checksum.'
             }
             $arguments.PreviousInstaller = $fixture
+            ./tools/test-installer.ps1 @arguments
           }
-          ./tools/test-installer.ps1 @arguments
 
       - name: Compute checksums
         run: |

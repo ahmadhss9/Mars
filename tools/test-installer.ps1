@@ -72,5 +72,7 @@ if (Get-ItemProperty -LiteralPath $registry -Name MARS -ErrorAction SilentlyCont
     throw 'Uninstall did not remove this installation’s startup entry.'
 }
 Remove-Item -LiteralPath $settings
-if ($env:GITHUB_STEP_SUMMARY) { "Installed footprint: **$installedBytes bytes**. Setup and uninstall passed; user settings were preserved." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
+$mode = if ($previousPath) { 'Upgrade' } else { 'Clean install' }
+if (-not (Get-ChildItem -LiteralPath $profile -Force)) { [IO.Directory]::Delete($profile) }
+if ($env:GITHUB_STEP_SUMMARY) { "$mode and uninstall passed. Installed footprint: **$installedBytes bytes**. User settings were preserved." | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
 Write-Host 'Installer, startup registration, and uninstall checks passed.'
