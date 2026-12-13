@@ -1,6 +1,20 @@
 # MARS
 
-MARS is a native Windows desktop island based on [Ada Notch](README.upstream.md). The current foundation runs Ada's interactive island and tray under a separate MARS identity, with its own startup entry and settings directories.
+<img src="assets/icon/mars_256.png" alt="MARS app icon" width="128" height="128">
+
+MARS is a native Windows desktop island that puts media, a quick overview, and everyday tools in a floating panel along the top edge of your display.
+
+## Download
+
+Get the [v0.1.0 release](https://github.com/ahmadhss9/Mars/releases/tag/v0.1.0) for x64 Windows. The installer adds a Start menu shortcut and offers optional startup at sign-in. The portable `mars.exe` runs directly. This release was tested on Windows 11.
+
+## What you can do
+
+- Click the island to open it. Click outside or press Escape to close it. Enable **Expand on hover** if you prefer hover.
+- Pick a display from the tray and place the island at the top left, center, or right. Adjust its collapsed size, margin, always-on-top behavior, and fullscreen visibility in Settings.
+- Choose a solid, translucent, or glass appearance. Customize opacity, accent color, glow, and motion. Glass can use an acrylic backdrop on supported Windows versions.
+- Use the island's media controls, file shelf, calendar, to-do list, and focus timer. Enable or disable individual pages in Settings.
+- Right-click the MARS tray icon to manage startup, monitor selection, appearance, and exit.
 
 ## Run from source
 
@@ -12,10 +26,8 @@ cargo test --locked
 .\target\release\mars.exe
 ```
 
-Click the island to open it, then click outside or press Escape to close it. Turn on **Expand on hover** in Settings if you prefer hover. Right-click the MARS tray icon for monitor, appearance, startup and exit options. Settings are stored in `%APPDATA%\MARS`, and machine-local data uses `%LOCALAPPDATA%\MARS`.
+MARS stores settings in `%APPDATA%\MARS` and machine-local data in `%LOCALAPPDATA%\MARS`.
 
-In Settings, choose top-left, top-center or top-right placement. You can adjust the top margin and collapsed size, disable always-on-top, or keep the island visible during fullscreen. Choose the display from **Notch monitor** in the tray menu.
+## License
 
-Choose **Glass** for an acrylic backdrop where Windows supports it, **Translucent** for tint and transparency, or **Solid** for an opaque surface. **Glass effects** controls transparency and glow across those styles. Settings also offers accent color, opacity and reduced motion.
-
-The [development roadmap](docs/mars-roadmap.md) tracks the MARS island, media and dashboard work. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Ada and third-party attribution.
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing and attribution.
