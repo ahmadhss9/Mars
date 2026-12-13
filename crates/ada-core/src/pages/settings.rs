@@ -6,11 +6,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::pages::{self, Choice, Feature, Flag, Host, Mouse, Page};
-use crate::store;
+use crate::store::{self, SETTINGS_FILE};
 use crate::theme;
 use crate::worker::{self, ShellCmd, Waker};
 
-const FILE: &str = "settings.txt";
 const COLS: usize = 2;
 const COL_GAP: f32 = 12.0;
 const ROW_H: f32 = 22.0;
@@ -107,7 +106,7 @@ impl SettingsPage {
 
         Self {
             rows,
-            map: store::read_kv(FILE),
+            map: store::read_kv(SETTINGS_FILE),
             rects: Vec::new(),
             last_area: None,
             view_h: theme::BODY_H,
@@ -163,7 +162,7 @@ impl SettingsPage {
         }
 
         let mut updated = BTreeMap::new();
-        let result = store::update_kv(FILE, |map| {
+        let result = store::update_kv(SETTINGS_FILE, |map| {
             match kind {
                 Kind::Feature(id) => {
                     let next_on = !is_row_on(&self.map, kind);
@@ -278,7 +277,7 @@ impl Page for SettingsPage {
                 let mut changed = false;
                 if !self.inside {
                     self.inside = true;
-                    let fresh = store::read_kv(FILE);
+                    let fresh = store::read_kv(SETTINGS_FILE);
                     if fresh != self.map {
                         self.map = fresh;
                         changed = true;

@@ -5,6 +5,7 @@ mod droptarget;
 mod identity;
 mod mascot;
 mod notch_theme;
+mod settings;
 mod shell;
 mod update;
 

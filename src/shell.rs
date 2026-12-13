@@ -25,6 +25,7 @@ use crate::droptarget::{self, DropData, DropHandler};
 use crate::identity;
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
+use crate::settings::{self, Background, Settings};
 use crate::update;
 use ada_core::anim::Spring;
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
@@ -44,18 +45,9 @@ const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
 const MENU_MINIMAL: usize = 4;
 const MENU_MONITOR_FIRST: usize = 5;
-/// Tray "Background" submenu ids: MENU_BG_FIRST + index into `BACKGROUNDS`.
+/// Tray "Background" submenu ids: MENU_BG_FIRST + index into `Background::ALL`.
 const MENU_BG_FIRST: usize = 40;
 const MENU_UPDATE: usize = 4_000;
-/// Expanded notch background styles: (stored value, label, panel opacity).
-/// The collapsed notch always stays solid black so it reads as a notch.
-const BACKGROUNDS: &[(&str, &str, f32)] = &[("solid", "Solid", 1.0), ("translucent", "Translucent", 0.72), ("glass", "Glass", 0.5)];
-const BG_OPTIONS: &[(&str, &str)] = &[("solid", "Solid"), ("translucent", "Translucent"), ("glass", "Glass")];
-const BG_KEY: &str = "background";
-const BG_DEFAULT: &str = "translucent";
-const ADA_CHOICES: &[pages::Choice] =
-    &[pages::Choice { label: "Background", key: BG_KEY, options: BG_OPTIONS, default: BG_DEFAULT }];
-const SETTINGS_FILE: &str = "settings.txt";
 /// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
 const HOTKEY_NEXT: i32 = 1;
 const HOTKEY_PREV: i32 = 2;
@@ -77,7 +69,6 @@ const CARD_WIDTHS: &[(&str, f32)] = &[
 const OTHER_CARD_W: f32 = 180.0;
 /// Cards shown until the user picks their own (setting `overview_cards`).
 const DEFAULT_CARDS: &[&str] = &["media", "system", "calendar", "claude"];
-const CARDS_KEY: &str = "overview_cards";
 /// More than this would make the cards too narrow to read.
 const MAX_CARDS: usize = 4;
 /// Card editor chips.
@@ -89,14 +80,6 @@ const CHIP_MOVE_W: f32 = 22.0;
 /// Card content inset from the card edge.
 const CARD_PAD_X: f32 = 10.0;
 const CARD_PAD_Y: f32 = 6.0;
-/// Ada-specific switches listed after the features on the Settings page.
-const ADA_FLAGS: &[pages::Flag] = &[
-    pages::Flag { label: "Mascot", key: "mascot", default_on: true },
-    pages::Flag { label: "Minimal notch", key: "minimal", default_on: false },
-    pages::Flag { label: "Desktop clock", key: "desktopclock", default_on: false },
-    pages::Flag { label: "Hide from screen sharing", key: "nocapture", default_on: true },
-    pages::Flag { label: "Check for updates", key: "updates", default_on: true },
-];
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = identity::NAME_WIDE;
 
@@ -244,13 +227,12 @@ struct App {
     /// True while the Ctrl+Tab hotkeys are registered.
     hotkeys: bool,
     desktop_clock: Option<DesktopClock>,
-    /// Index into `BACKGROUNDS` of the chosen expanded background.
-    background: usize,
+    background: Background,
     /// False until the user picked a background: the Overview then shows the
     /// one-time style picker instead of the cards.
     background_chosen: bool,
     /// Style tile under the cursor in the picker (previewed live).
-    background_preview: Option<usize>,
+    background_preview: Option<Background>,
     /// True while the picker was reopened from the Overview's style button.
     picker_open: bool,
     /// Page ids of the Overview cards in order (`None` = `DEFAULT_CARDS`).
@@ -399,31 +381,23 @@ impl App {
 
     /// Applies settings.txt to the window and its pages.
     fn reload_settings(&mut self) {
-        let settings = store::read_kv(SETTINGS_FILE);
+        let settings = Settings::load();
         let first_load = self.pages.is_empty();
-        self.mascot_enabled = settings.get("mascot").map_or(true, |v| v != "0");
-        self.minimal = settings.get("minimal").is_some_and(|v| v == "1");
-        self.updates_enabled = settings.get("updates").map_or(true, |v| v != "0");
-        let bg = settings.get(BG_KEY).map(String::as_str);
-        self.background_chosen = bg.is_some();
-        self.background = BACKGROUNDS
-            .iter()
-            .position(|(v, _, _)| Some(*v) == bg)
-            .or_else(|| BACKGROUNDS.iter().position(|(v, _, _)| *v == BG_DEFAULT))
-            .unwrap_or(0);
+        self.mascot_enabled = settings.mascot;
+        self.minimal = settings.minimal;
+        self.updates_enabled = settings.check_for_updates;
+        self.background_chosen = settings.background.is_some();
+        self.background = settings.background.unwrap_or(Background::DEFAULT);
         self.background_preview = None;
         self.picker_open = false;
-        self.overview_cards = settings
-            .get(CARDS_KEY)
-            .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-        let want_clock = settings.get("desktopclock").is_some_and(|v| v == "1");
-        if want_clock && self.desktop_clock.is_none() {
+        self.overview_cards = settings.overview_cards;
+        if settings.desktop_clock && self.desktop_clock.is_none() {
             self.desktop_clock = DesktopClock::new().ok();
-        } else if !want_clock {
+        } else if !settings.desktop_clock {
             self.desktop_clock = None;
         }
         unsafe {
-            if settings.get("nocapture").map_or(true, |v| v != "0") {
+            if settings.hide_from_capture {
                 if SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
                     let _ = SetWindowDisplayAffinity(self.hwnd, WDA_MONITOR);
                 }
@@ -431,17 +405,13 @@ impl App {
                 let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
             }
         }
-        let disabled: Vec<String> = settings
-            .get(pages::DISABLED_KEY)
-            .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-            .unwrap_or_default();
-        if disabled != self.disabled || first_load {
+        if settings.disabled != self.disabled || first_load {
             let current_id = self.page_ids.get(self.current).copied();
-            self.disabled = disabled;
+            self.disabled = settings.disabled;
             let off = self.disabled.clone();
             let old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
             let (mut ids, mut built): (Vec<_>, Vec<_>) =
-                pages::build(self.waker, pages::ALL_FEATURES, ADA_FLAGS, ADA_CHOICES, |id| !off.iter().any(|x| x == id), old)
+                pages::build(self.waker, pages::ALL_FEATURES, settings::FLAGS, settings::CHOICES, |id| !off.iter().any(|x| x == id), old)
                     .into_iter()
                     .unzip();
             if built.iter().any(|p| p.card_accent().is_some()) {
@@ -460,10 +430,9 @@ impl App {
         }
         self.refresh_activity();
         self.update_targets();
-        let monitor = settings.get("monitor");
-        let monitor_changed = self.monitor.as_ref() != monitor;
+        let monitor_changed = self.monitor != settings.monitor;
         if monitor_changed {
-            self.monitor = monitor.cloned();
+            self.monitor = settings.monitor;
         }
         if first_load {
             return;
@@ -476,9 +445,7 @@ impl App {
     }
 
     fn set_setting(&mut self, key: &str, value: &str) {
-        if store::update_kv(SETTINGS_FILE, |settings| {
-            settings.insert(key.to_string(), value.to_string());
-        }).is_ok() {
+        if settings::set(key, value).is_ok() {
             self.reload_settings();
         }
     }
@@ -571,7 +538,7 @@ impl App {
     fn save_cards(&mut self, cards: &[usize]) {
         let value = cards.iter().map(|&i| self.page_ids[i]).collect::<Vec<_>>().join(",");
         // An empty value still counts as "chosen" (no cards), unlike a missing key.
-        self.set_setting(CARDS_KEY, if value.is_empty() { "-" } else { &value });
+        self.set_setting(settings::CARDS_KEY, if value.is_empty() { "-" } else { &value });
     }
 
     /// Overview cards: (page index, card rect) in display order, scaled to fit the body.
@@ -686,14 +653,16 @@ impl App {
         changed
     }
 
-    /// Tiles of the background picker: (index into `BACKGROUNDS`, rect).
-    fn picker_tiles(&self) -> Vec<(usize, Rect)> {
+    fn picker_tiles(&self) -> Vec<(Background, Rect)> {
         let body = self.body();
         let (w, h, gap) = (150.0, 54.0, 12.0);
-        let total = w * BACKGROUNDS.len() as f32 + gap * (BACKGROUNDS.len() as f32 - 1.0);
+        let count = Background::ALL.len() as f32;
+        let total = w * count + gap * (count - 1.0);
         let x0 = body.center().x - total / 2.0;
         let y = body.bottom() - h - 2.0;
-        (0..BACKGROUNDS.len()).map(|i| (i, Rect::new(x0 + i as f32 * (w + gap), y, w, h))).collect()
+        Background::ALL.into_iter().enumerate()
+            .map(|(i, style)| (style, Rect::new(x0 + i as f32 * (w + gap), y, w, h)))
+            .collect()
     }
 
     /// Picker input: hovering a tile previews it on the real panel, a click saves it.
@@ -703,10 +672,10 @@ impl App {
             Mouse::Leave => None,
             _ => return false,
         };
-        let hit = pt.and_then(|p| self.picker_tiles().into_iter().find(|(_, r)| r.contains(p)).map(|(i, _)| i));
-        if let (Mouse::Down(_), Some(i)) = (ev, hit) {
+        let hit = pt.and_then(|p| self.picker_tiles().into_iter().find(|(_, r)| r.contains(p)).map(|(style, _)| style));
+        if let (Mouse::Down(_), Some(style)) = (ev, hit) {
             // Also closes a reopened picker (reload_settings clears picker_open).
-            self.set_setting(BG_KEY, BACKGROUNDS[i].0);
+            self.set_setting(settings::BACKGROUND_KEY, style.key());
             return true;
         }
         let changed = hit != self.background_preview;
@@ -952,7 +921,7 @@ impl App {
         let picker_tiles = if picker { self.picker_tiles() } else { Vec::new() };
         let shown_bg = self.background_preview.unwrap_or(self.background);
         // Solid while collapsed, fading to the chosen opacity as the panel opens.
-        let bg_alpha = 1.0 + (BACKGROUNDS[shown_bg].2 - 1.0) * t.clamp(0.0, 1.0);
+        let bg_alpha = 1.0 + (shown_bg.opacity() - 1.0) * t.clamp(0.0, 1.0);
         let mascot = &self.mascot;
         let pages = &mut self.pages;
 
@@ -1448,9 +1417,9 @@ impl App {
                 }
             }
             if let Ok(submenu) = CreatePopupMenu() {
-                for (i, (_, label, _)) in BACKGROUNDS.iter().enumerate() {
-                    let flags = if i == self.background && self.background_chosen { MF_STRING | MF_CHECKED } else { MF_STRING };
-                    let _ = AppendMenuW(submenu, flags, MENU_BG_FIRST + i, &HSTRING::from(*label));
+                for (i, style) in Background::ALL.into_iter().enumerate() {
+                    let flags = if style == self.background && self.background_chosen { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(submenu, flags, MENU_BG_FIRST + i, &HSTRING::from(style.label()));
                 }
                 if AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Background")).is_err() {
                     let _ = DestroyMenu(submenu);
@@ -1482,8 +1451,8 @@ impl App {
                 MENU_EXIT => {
                     let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
-                id if (MENU_BG_FIRST..MENU_BG_FIRST + BACKGROUNDS.len()).contains(&id) => {
-                    self.set_setting(BG_KEY, BACKGROUNDS[id - MENU_BG_FIRST].0);
+                id if (MENU_BG_FIRST..MENU_BG_FIRST + Background::ALL.len()).contains(&id) => {
+                    self.set_setting(settings::BACKGROUND_KEY, Background::ALL[id - MENU_BG_FIRST].key());
                 }
                 id if id >= MENU_MONITOR_FIRST => {
                     if let Some(monitor) = monitors.get(id - MENU_MONITOR_FIRST) {
@@ -1554,13 +1523,13 @@ fn draw_peek(ctx: &mut DrawCtx, panel: Rect, p: &Peek) {
 /// One-time background picker shown on the Overview until a style is chosen:
 /// a heading and one tile per style, each previewing its panel opacity over a
 /// colorful backdrop (the live panel follows the hovered tile).
-fn draw_picker(ctx: &mut DrawCtx, body: Rect, tiles: &[(usize, Rect)], shown: usize, dx: f32) {
+fn draw_picker(ctx: &mut DrawCtx, body: Rect, tiles: &[(Background, Rect)], shown: Background, dx: f32) {
     let heading = Rect::new(body.x, body.y, body.w, 18.0);
     ctx.text("Pick a look for your notch", heading, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center));
     let sub = Rect::new(body.x, body.y + 17.0, body.w, 14.0);
     let hint = "Hover to preview, click to choose. You can change it later in Settings.";
     ctx.text(hint, sub, TextStyle::new(10.5, Weight::Regular, theme::TEXT_DIM).align(Align::Center));
-    for &(i, r) in tiles {
+    for &(style, r) in tiles {
         let r = r.offset(dx, 0.0);
         // Backdrop standing in for the wallpaper.
         ctx.fill_rect_gradient(
@@ -1571,9 +1540,9 @@ fn draw_picker(ctx: &mut DrawCtx, body: Rect, tiles: &[(usize, Rect)], shown: us
             &[(0.0, Color::rgba(0.93, 0.30, 0.62, 1.0)), (0.5, Color::rgba(0.55, 0.38, 1.0, 1.0)), (1.0, Color::rgba(0.10, 0.85, 0.65, 1.0))],
         );
         // The panel at this style's opacity.
-        ctx.fill_rect(r.inset(8.0, 8.0), 8.0, theme::BG.with_alpha(BACKGROUNDS[i].2));
-        ctx.text(BACKGROUNDS[i].1, r.inset(8.0, 8.0), TextStyle::new(12.5, Weight::Bold, theme::TEXT).align(Align::Center));
-        let (color, width) = if i == shown { (theme::TEXT, 2.0) } else { (theme::BORDER, 1.0) };
+        ctx.fill_rect(r.inset(8.0, 8.0), 8.0, theme::BG.with_alpha(style.opacity()));
+        ctx.text(style.label(), r.inset(8.0, 8.0), TextStyle::new(12.5, Weight::Bold, theme::TEXT).align(Align::Center));
+        let (color, width) = if style == shown { (theme::TEXT, 2.0) } else { (theme::BORDER, 1.0) };
         ctx.stroke_rect(r, 12.0, color, width, false);
     }
 }
@@ -1913,7 +1882,7 @@ pub fn run() -> Result<()> {
             battery: read_battery(),
             minute: GetLocalTime().wMinute,
             mascot: Mascot::new(),
-            mascot_enabled: store::read_kv(SETTINGS_FILE).get("mascot").map_or(true, |v| v != "0"),
+            mascot_enabled: true,
             mascot_last: Instant::now(),
             waker,
             minimal: false,
@@ -1927,7 +1896,7 @@ pub fn run() -> Result<()> {
             dragging: false,
             pinned: false,
             card_hover: None,
-            background: 0,
+            background: Background::DEFAULT,
             background_chosen: true,
             background_preview: None,
             picker_open: false,

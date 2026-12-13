@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const DEFAULT_APP_NAME: &str = "Ada";
+pub const SETTINGS_FILE: &str = "settings.txt";
 
 static APP_NAME: OnceLock<&'static str> = OnceLock::new();
 
