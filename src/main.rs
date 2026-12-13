@@ -24,6 +24,9 @@ fn main() -> Result<()> {
         SetCurrentProcessExplicitAppUserModelID(identity::APP_USER_MODEL_ID)?;
         let mutex = CreateMutexW(None, true, identity::INSTANCE_MUTEX)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !std::env::args_os().any(|arg| arg == "--background" || arg == "--startup") {
+                shell::reopen_running();
+            }
             return CloseHandle(mutex);
         }
         // OLE (STA) on the UI thread: needed for drag-and-drop with the shelf.

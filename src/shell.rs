@@ -31,7 +31,7 @@ use crate::identity;
 use crate::island_input::{self, WM_ISLAND_DISMISS};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
-use crate::settings::{self, Accent, Appearance, Background, IslandGeometry, Position, Settings};
+use crate::settings::{self, Accent, Appearance, Background, IslandGeometry, Position, Runtime, Settings};
 use crate::update;
 use ada_core::anim::Spring;
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
@@ -42,6 +42,7 @@ use ada_core::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 5;
 pub const WM_SET_STARTUP: u32 = WM_APP + 6;
+pub const WM_TOGGLE_ISLAND: u32 = WM_APP + 7;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -57,6 +58,9 @@ const MENU_MONITOR_FIRST: usize = 5;
 const MENU_BG_FIRST: usize = 40;
 const MENU_UPDATE: usize = 4_000;
 const MENU_OPEN: usize = 4_001;
+const MENU_SETTINGS: usize = 4_002;
+const MENU_VISIBILITY: usize = 4_003;
+const MENU_ISLAND_ENABLED: usize = 4_004;
 /// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
 const HOTKEY_NEXT: i32 = 1;
 const HOTKEY_PREV: i32 = 2;
@@ -230,8 +234,10 @@ struct App {
     anim_interval: u32,
     /// Last window region applied, to skip redundant SetWindowRgn calls.
     last_region: (i32, i32, i32, i32),
-    /// True while hidden because a fullscreen app (game, video, slideshow) is in front.
-    hidden_for_fullscreen: bool,
+    runtime: Runtime,
+    island_visible: bool,
+    manual_hidden: bool,
+    tray_registered: bool,
     hovering: bool,
     expand_on_hover: bool,
     opened_by_click: bool,
@@ -391,7 +397,7 @@ impl App {
     }
 
     fn activity_animating(&self) -> bool {
-        if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+        if self.appearance.reduce_motion || !self.island_visible {
             return false;
         }
         self.expand.target < 0.5 && self.activity.is_some_and(|i| self.pages[i].activity_animating())
@@ -444,6 +450,9 @@ impl App {
             || self.monitor != settings.monitor;
         self.geometry = settings.geometry;
         self.appearance = settings.appearance;
+        if first_load { self.manual_hidden = !settings.runtime.show_on_launch; }
+        if !self.runtime.island_enabled && settings.runtime.island_enabled { self.manual_hidden = false; }
+        self.runtime = settings.runtime;
         self.monitor = settings.monitor;
         self.always_on_top = settings.always_on_top;
         self.hide_in_fullscreen = settings.hide_in_fullscreen;
@@ -495,6 +504,8 @@ impl App {
         if first_load {
             return;
         }
+        self.sync_tray();
+        dashboard::sync_preferences();
         self.guard_z_order();
         if placement_changed {
             self.place_window();
@@ -507,7 +518,7 @@ impl App {
     fn update_dashboard(&mut self) {
         if !dashboard::visible() { return; }
         dashboard::update(dashboard::Status {
-            island: !self.hidden_for_fullscreen,
+            island: self.island_visible,
             media: self.pages.iter().find_map(|page| page.now_playing()).unwrap_or_default(),
             widgets: self.page_ids.iter().filter(|id| !matches!(**id, "overview" | "media" | "settings")).count()
                 + usize::from(self.desktop_clock.is_some()),
@@ -913,17 +924,19 @@ impl App {
     }
 
     fn guard_z_order(&mut self) {
-        let fullscreen = self.hide_in_fullscreen && fullscreen_on_island_monitor(self.hwnd);
-        if fullscreen != self.hidden_for_fullscreen {
-            self.hidden_for_fullscreen = fullscreen;
+        let visible = self.runtime.island_enabled && !self.manual_hidden
+            && !(self.hide_in_fullscreen && fullscreen_on_island_monitor(self.hwnd));
+        if visible != self.island_visible {
+            self.island_visible = visible;
             unsafe {
-                let _ = ShowWindow(self.hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
-            if fullscreen {
+            if visible {
+                self.redraw();
+            } else {
+                self.hovering = false;
                 self.dismiss(false);
                 self.apply_acrylic(false);
-            } else {
-                self.redraw();
             }
         }
         unsafe {
@@ -939,6 +952,25 @@ impl App {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
             }
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        if self.runtime.show_tray && !self.tray_registered {
+            self.tray_registered = add_tray_icon(self.hwnd);
+        } else if !self.runtime.show_tray && self.tray_registered {
+            remove_tray_icon(self.hwnd);
+            self.tray_registered = false;
+        }
+    }
+
+    fn toggle_island(&mut self) {
+        if !self.runtime.island_enabled {
+            self.set_setting("island_enabled", "1");
+        } else {
+            self.manual_hidden = !self.manual_hidden;
+            self.guard_z_order();
+            self.update_dashboard();
         }
     }
 
@@ -1004,7 +1036,7 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(1.0 / 30.0);
         self.last_frame = now;
-        let (a, b, c) = if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+        let (a, b, c) = if self.appearance.reduce_motion || !self.island_visible {
             for spring in [&mut self.expand, &mut self.width, &mut self.height, &mut self.peek_t, &mut self.page_shift] {
                 spring.snap(spring.target);
             }
@@ -1028,7 +1060,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        if self.hidden_for_fullscreen {
+        if !self.island_visible {
             return;
         }
         self.update_region();
@@ -1435,6 +1467,7 @@ impl App {
     }
 
     fn on_tick(&mut self) {
+        self.sync_tray();
         self.guard_z_order();
         if self.updates_enabled {
             self.update_countdown = self.update_countdown.saturating_sub(1);
@@ -1551,7 +1584,7 @@ impl App {
     /// Polls idle time twice a second while no animation is running, so the
     /// mascot can appear after 15 s of inactivity.
     fn on_mascot_timer(&mut self) {
-        if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+        if self.appearance.reduce_motion || !self.island_visible {
             return;
         }
         if !self.animating && self.step_mascot() {
@@ -1563,6 +1596,13 @@ impl App {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open MARS"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Open Settings"));
+            if self.runtime.island_enabled {
+                let label = if self.manual_hidden { w!("Show Island") } else { w!("Hide Island") };
+                let _ = AppendMenuW(menu, MF_STRING, MENU_VISIBILITY, label);
+            }
+            let label = if self.runtime.island_enabled { w!("Disable Island") } else { w!("Enable Island") };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ISLAND_ENABLED, label);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let available = if self.updates_enabled { update::available() } else { None };
             if let Some(update) = &available {
@@ -1620,12 +1660,17 @@ impl App {
             let _ = DestroyMenu(menu);
             match cmd.0 as usize {
                 MENU_OPEN => { let _ = PostMessageW(self.hwnd, WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0)); }
+                MENU_SETTINGS => { let _ = PostMessageW(self.hwnd, WM_OPEN_DASHBOARD, WPARAM(1), LPARAM(0)); }
+                MENU_VISIBILITY => self.toggle_island(),
+                MENU_ISLAND_ENABLED => {
+                    self.set_setting("island_enabled", if self.runtime.island_enabled { "0" } else { "1" });
+                }
                 MENU_UPDATE => {
                     if let Some(update) = available {
                         let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(update.url), None, None, SW_SHOWNORMAL);
                     }
                 }
-                MENU_STARTUP => set_startup(!startup_enabled()),
+                MENU_STARTUP => { set_startup(!startup_enabled()); self.update_dashboard(); }
                 MENU_MASCOT => {
                     let value = if self.mascot_enabled { "0" } else { "1" };
                     self.set_setting("mascot", value);
@@ -1829,21 +1874,21 @@ fn startup_enabled() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None).is_ok() }
 }
 
-fn set_startup(enable: bool) {
+fn set_startup(enable: bool) -> bool {
     unsafe {
         if enable {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
-            let _ = RegSetKeyValueW(
+            let Ok(exe) = std::env::current_exe() else { return false };
+            let value: Vec<u16> = format!("\"{}\" --startup", exe.display()).encode_utf16().chain(Some(0)).collect();
+            RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 RUN_KEY,
                 RUN_VALUE,
                 REG_SZ.0,
                 Some(value.as_ptr().cast()),
                 (value.len() * 2) as u32,
-            );
+            ).is_ok()
         } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+            !startup_enabled() || RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).is_ok()
         }
     }
 }
@@ -1864,7 +1909,7 @@ fn app_icon() -> (HICON, bool) {
     }
 }
 
-fn add_tray_icon(hwnd: HWND) {
+fn add_tray_icon(hwnd: HWND) -> bool {
     unsafe {
         let (icon, owned) = app_icon();
         let mut nid = NOTIFYICONDATAW {
@@ -1879,10 +1924,11 @@ fn add_tray_icon(hwnd: HWND) {
         for (dst, src) in nid.szTip.iter_mut().zip(identity::NAME.encode_utf16()) {
             *dst = src;
         }
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
         if owned {
             let _ = DestroyIcon(icon);
         }
+        added
     }
 }
 
@@ -1921,13 +1967,18 @@ fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_OPEN_DASHBOARD {
-        let _ = dashboard::show(hwnd, Panel::Overview);
+        let _ = dashboard::show(hwnd, if wparam.0 == 1 { Panel::Island } else { Panel::Overview });
         with_app(App::update_dashboard);
         return LRESULT(0);
     }
     if msg == WM_SET_STARTUP {
-        set_startup(wparam.0 != 0);
+        let saved = set_startup(wparam.0 != 0);
+        dashboard::startup_result(startup_enabled(), saved);
         with_app(App::update_dashboard);
+        return LRESULT(0);
+    }
+    if msg == WM_TOGGLE_ISLAND {
+        with_app(App::toggle_island);
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
@@ -1941,7 +1992,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         return LRESULT(0);
     }
     if matches!(msg, m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed)) {
-        add_tray_icon(hwnd);
+        with_app(|app| { app.tray_registered = false; app.sync_tray(); });
         return LRESULT(0);
     }
     let handled = APP.with(|cell| {
@@ -1994,7 +2045,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     app.show_tray_menu();
                 } else if event == WM_LBUTTONUP {
-                    if app.expand.target > 0.5 {
+                    if !app.island_visible {
+                        unsafe { let _ = PostMessageW(hwnd, WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0)); }
+                    } else if app.expand.target > 0.5 {
                         app.dismiss(false);
                     } else {
                         app.opened_by_click = true;
@@ -2077,7 +2130,10 @@ pub fn run() -> Result<()> {
             animating: false,
             anim_interval: 0,
             last_region: (0, 0, 0, 0),
-            hidden_for_fullscreen: false,
+            runtime: Runtime::default(),
+            island_visible: false,
+            manual_hidden: false,
+            tray_registered: false,
             hovering: false,
             expand_on_hover: false,
             opened_by_click: false,
@@ -2121,15 +2177,14 @@ pub fn run() -> Result<()> {
         app.place_window();
         APP.with(|cell| *cell.borrow_mut() = Some(app));
 
-        add_tray_icon(hwnd);
+        with_app(App::sync_tray);
         // OLE drop target: gives drag-over feedback (expand to the shelf) and
         // accepts links; WM_DROPFILES stays as a fallback if this fails.
         let _ = RegisterDragDrop(hwnd, &droptarget::create(Box::new(ShellDrop)));
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         with_app(App::guard_z_order);
         SetTimer(hwnd, TIMER_TICK, 1000, None);
         SetTimer(hwnd, TIMER_MASCOT, 500, None);
-        if !std::env::args_os().any(|arg| arg == "--background") {
+        if wants_dashboard(std::env::args_os(), Settings::load().runtime) {
             let _ = dashboard::show(hwnd, Panel::Overview);
             with_app(App::update_dashboard);
         }
@@ -2162,6 +2217,27 @@ pub fn run() -> Result<()> {
         let app = APP.with(|cell| cell.borrow_mut().take());
         drop(app);
         result
+    }
+}
+
+fn wants_dashboard(args: impl Iterator<Item = std::ffi::OsString>, runtime: Runtime) -> bool {
+    !args.into_iter().any(|arg| {
+        (arg == "--background" && runtime.background) || (arg == "--startup" && runtime.start_minimized && runtime.background)
+    })
+}
+
+pub fn reopen_running() {
+    for _ in 0..20 {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(identity::NOTCH_CLASS, identity::NAME_WIDE) {
+                let mut process = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                if process != 0 { let _ = AllowSetForegroundWindow(process); }
+                let _ = PostMessageW(hwnd, WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0));
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(75));
     }
 }
 

@@ -56,7 +56,7 @@ pub struct Status {
 #[derive(Clone, Copy)]
 enum Action {
     Flag(&'static str), Feature(&'static str), Choice(pages::Choice),
-    ApplyMedia, VisitProject, ApplyStartup, Navigate(Panel),
+    ApplyMedia, VisitProject, ApplyStartup, Navigate(Panel), ToggleIsland,
 }
 
 #[derive(Clone, Copy)]
@@ -159,6 +159,42 @@ pub fn close() {
     }
 }
 
+pub fn startup_result(enabled: bool, saved: bool) {
+    WINDOW.with(|slot| {
+        if let Some(window) = slot.borrow_mut().as_mut() {
+            window.status.startup = enabled;
+            window.update_status();
+            window.notice(if saved { "Startup setting saved." } else { "Windows could not change the startup setting." });
+        }
+    });
+}
+
+pub fn sync_preferences() {
+    WINDOW.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else { return };
+        let Some(window) = slot.as_ref() else { return };
+        let values = store::read_kv(store::SETTINGS_FILE);
+        for item in &window.body {
+            let checked = match item.action {
+                Some(Action::Flag(key)) => settings::FLAGS.iter().find(|flag| flag.key == key)
+                    .map(|flag| flag_on(&values, key, flag.default_on)),
+                Some(Action::Feature(feature)) => Some(is_enabled(&values, feature)),
+                Some(Action::Choice(choice)) => {
+                    let current = values.get(choice.key).map(String::as_str).unwrap_or(choice.default);
+                    if let Some(index) = choice.options.iter().position(|(value, _)| *value == current) {
+                        unsafe { SendMessageW(item.hwnd, CB_SETCURSEL, WPARAM(index), LPARAM(0)); }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(value) = checked {
+                unsafe { SendMessageW(item.hwnd, BM_SETCHECK, WPARAM(usize::from(value)), LPARAM(0)); }
+            }
+        }
+    });
+}
+
 impl Window {
     fn new(hwnd: HWND, shell: HWND) -> Self {
         let dpi = unsafe { GetDpiForWindow(hwnd).max(96) as i32 };
@@ -223,12 +259,14 @@ impl Window {
                     self.label("", [x, top + 31, 181, 32], Style::Quiet);
                 }
                 y += 229;
+                self.button("Show / hide island", Action::ToggleIsland, &mut y);
                 self.button("Island settings", Action::Navigate(Panel::Island), &mut y);
                 self.button("Media settings", Action::Navigate(Panel::Media), &mut y);
             }
             Panel::Island => {
                 for key in ["island_position", "island_margin", "island_width", "island_height"] { self.pick(key, &values, &mut y); }
                 for key in ["expand_on_hover", "always_on_top", "hide_in_fullscreen", "minimal", "nocapture"] { self.flag(key, &values, &mut y); }
+                self.flag("island_enabled", &values, &mut y);
             }
             Panel::Media => {
                 self.check("Enable media integration", Action::Feature("media"), is_enabled(&values, "media"), &mut y);
@@ -249,7 +287,10 @@ impl Window {
                 for key in ["glass_effects", "accent_glow", "mascot"] { self.flag(key, &values, &mut y); }
             }
             Panel::Performance => self.flag("reduce_motion", &values, &mut y),
-            Panel::Background => self.check("Start with Windows", Action::ApplyStartup, self.status.startup, &mut y),
+            Panel::Background => {
+                self.check("Start with Windows", Action::ApplyStartup, self.status.startup, &mut y);
+                for key in ["start_minimized", "show_island_on_launch", "run_background", "close_to_tray", "show_tray"] { self.flag(key, &values, &mut y); }
+            }
             Panel::General => self.flag("updates", &values, &mut y),
             Panel::About => {
                 self.label(concat!("Version ", env!("CARGO_PKG_VERSION")), [X, y, 290, 26], Style::Normal);
@@ -346,6 +387,10 @@ impl Window {
                 return;
             }
             Action::Navigate(panel) => { self.open_panel(panel); return; }
+            Action::ToggleIsland => {
+                unsafe { let _ = PostMessageW(self.shell, crate::shell::WM_TOGGLE_ISLAND, WPARAM(0), LPARAM(0)); }
+                return;
+            }
             _ => return,
         };
         match outcome {
@@ -518,6 +563,20 @@ fn set_feature(feature: &str, enabled: bool) -> io::Result<()> {
 }
 
 extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if message == WM_CLOSE {
+        let runtime = settings::Settings::load().runtime;
+        let shell = WINDOW.with(|slot| slot.borrow().as_ref().map(|window| window.shell));
+        unsafe {
+            if !runtime.background {
+                if let Some(shell) = shell { let _ = PostMessageW(shell, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            } else if runtime.close_to_tray {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        return LRESULT(0);
+    }
     if message == WM_NCDESTROY {
         WINDOW.with(|slot| { if let Ok(mut slot) = slot.try_borrow_mut() { *slot = None; } });
     }
@@ -539,7 +598,6 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> 
                     return Some(LRESULT(if card { window.card } else { window.bg }.0 as isize));
                 }
                 WM_COMMAND => window.command(wp.0 as u16, (wp.0 >> 16) as u16),
-                WM_CLOSE => { let _ = ShowWindow(hwnd, SW_HIDE); }
                 WM_SIZE => window.layout(),
                 WM_GETMINMAXINFO => {
                     let limits = &mut *(lp.0 as *mut MINMAXINFO);

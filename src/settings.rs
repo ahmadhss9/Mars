@@ -18,10 +18,17 @@ const HIDE_IN_FULLSCREEN: Flag = Flag { label: "Hide in fullscreen", key: "hide_
 const GLASS_EFFECTS: Flag = Flag { label: "Glass effects", key: "glass_effects", default_on: true };
 const ACCENT_GLOW: Flag = Flag { label: "Accent glow", key: "accent_glow", default_on: true };
 const REDUCE_MOTION: Flag = Flag { label: "Reduce motion", key: "reduce_motion", default_on: false };
+const ISLAND_ENABLED: Flag = Flag { label: "Enable island", key: "island_enabled", default_on: true };
+const SHOW_ON_LAUNCH: Flag = Flag { label: "Show island on launch", key: "show_island_on_launch", default_on: true };
+const START_MINIMIZED: Flag = Flag { label: "Start minimized at sign-in", key: "start_minimized", default_on: true };
+const RUN_BACKGROUND: Flag = Flag { label: "Run in background", key: "run_background", default_on: true };
+const CLOSE_TO_TRAY: Flag = Flag { label: "Close to tray", key: "close_to_tray", default_on: true };
+const SHOW_TRAY: Flag = Flag { label: "Show tray icon", key: "show_tray", default_on: true };
 
 pub const FLAGS: &[Flag] = &[
     EXPAND_ON_HOVER, ALWAYS_ON_TOP, HIDE_IN_FULLSCREEN, MASCOT, MINIMAL, DESKTOP_CLOCK,
     HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES, GLASS_EFFECTS, ACCENT_GLOW, REDUCE_MOTION,
+    ISLAND_ENABLED, SHOW_ON_LAUNCH, START_MINIMIZED, RUN_BACKGROUND, CLOSE_TO_TRAY, SHOW_TRAY,
 ];
 
 pub const CHOICES: &[Choice] = &[
@@ -165,11 +172,30 @@ pub struct Settings {
     pub always_on_top: bool,
     pub hide_in_fullscreen: bool,
     pub geometry: IslandGeometry,
+    pub runtime: Runtime,
     pub appearance: Appearance,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
     pub overview_cards: Option<Vec<String>>,
     pub monitor: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Runtime {
+    pub island_enabled: bool,
+    pub show_on_launch: bool,
+    pub start_minimized: bool,
+    pub background: bool,
+    pub close_to_tray: bool,
+    pub show_tray: bool,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self { island_enabled: ISLAND_ENABLED.default_on, show_on_launch: SHOW_ON_LAUNCH.default_on,
+            start_minimized: START_MINIMIZED.default_on, background: RUN_BACKGROUND.default_on,
+            close_to_tray: CLOSE_TO_TRAY.default_on, show_tray: SHOW_TRAY.default_on }
+    }
 }
 
 impl Settings {
@@ -201,6 +227,9 @@ impl Settings {
             expand_on_hover: flag(EXPAND_ON_HOVER),
             always_on_top: flag(ALWAYS_ON_TOP),
             hide_in_fullscreen: flag(HIDE_IN_FULLSCREEN),
+            runtime: Runtime { island_enabled: flag(ISLAND_ENABLED), show_on_launch: flag(SHOW_ON_LAUNCH),
+                start_minimized: flag(START_MINIMIZED), background: flag(RUN_BACKGROUND),
+                close_to_tray: flag(CLOSE_TO_TRAY), show_tray: flag(SHOW_TRAY) },
             geometry: IslandGeometry {
                 position: match values.get("island_position").map(String::as_str) {
                     Some("left") => Position::Left,
