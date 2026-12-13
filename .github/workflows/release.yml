@@ -39,6 +39,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\mars.exe dist\mars.exe -Force
+          Copy-Item LICENSE, NOTICE dist -Force
           python tools/set_icon.py "$PWD\dist\mars.exe" "$PWD\assets\icon\mars.ico"
 
       - name: Install Inno Setup
@@ -54,20 +55,32 @@ jobs:
 
       - name: Compute checksums
         run: |
-          $files = @("dist\mars.exe") + (Get-ChildItem dist -Filter "MARS-Setup-*.exe" | ForEach-Object { $_.FullName })
+          $files = @("dist\mars.exe", "dist\MARS-Setup-$env:MARS_VERSION.exe", "dist\LICENSE", "dist\NOTICE")
           $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $f).Hash.ToLower()
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f -ErrorAction Stop).Hash.ToLowerInvariant()
             "$hash  $(Split-Path $f -Leaf)"
           }
           $lines | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ascii
           Get-Content dist\SHA256SUMS.txt
 
+      - name: Select release notes
+        id: notes
+        run: |
+          $notes = "docs/releases/v$env:MARS_VERSION.md"
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            "path=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: MARS v${{ env.MARS_VERSION }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: ${{ steps.notes.outputs.path == '' }}
+          fail_on_unmatched_files: true
           files: |
-            dist/MARS-Setup-*.exe
+            dist/MARS-Setup-${{ env.MARS_VERSION }}.exe
             dist/mars.exe
             dist/SHA256SUMS.txt
+            dist/LICENSE
+            dist/NOTICE
