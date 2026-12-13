@@ -98,11 +98,17 @@ jobs:
             Portable = 'dist/mars.exe'
           }
           & $script @arguments
-          if ($env:MARS_VERSION -eq '0.2.0') {
-            $fixture = Join-Path $env:RUNNER_TEMP 'MARS-Setup-0.1.0.exe'
-            Invoke-WebRequest -Uri 'https://github.com/ahmadhss9/Mars/releases/download/v0.1.0/MARS-Setup-0.1.0.exe' -OutFile $fixture
-            if ((Get-FileHash -LiteralPath $fixture).Hash -ne '8452c314977b34c7ea66f8e99662fdfb913343a202da45312b9f0796e57812d8') {
-              throw 'The v0.1.0 upgrade fixture has an unexpected checksum.'
+          $upgrades = @{
+            '0.2.0' = @{ Version = '0.1.0'; Hash = '8452c314977b34c7ea66f8e99662fdfb913343a202da45312b9f0796e57812d8' }
+            '0.2.1' = @{ Version = '0.2.0'; Hash = '21df0b1dde1731d46aef4f6d901d581c53e6a432c8df311ee019908e0bdb1bfc' }
+          }
+          $previous = $upgrades[$env:MARS_VERSION]
+          if ($previous) {
+            $filename = "MARS-Setup-$($previous.Version).exe"
+            $fixture = Join-Path $env:RUNNER_TEMP $filename
+            Invoke-WebRequest -Uri "https://github.com/ahmadhss9/Mars/releases/download/v$($previous.Version)/$filename" -OutFile $fixture
+            if ((Get-FileHash -LiteralPath $fixture).Hash -ne $previous.Hash) {
+              throw "The v$($previous.Version) upgrade fixture has an unexpected checksum."
             }
             $arguments.PreviousInstaller = $fixture
             & $script @arguments
