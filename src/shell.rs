@@ -9,6 +9,10 @@ use std::time::Instant;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
@@ -26,7 +30,7 @@ use crate::identity;
 use crate::island_input::{self, WM_ISLAND_DISMISS};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
-use crate::settings::{self, Background, IslandGeometry, Position, Settings};
+use crate::settings::{self, Accent, Appearance, Background, IslandGeometry, Position, Settings};
 use crate::update;
 use ada_core::anim::Spring;
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
@@ -221,7 +225,7 @@ struct App {
     /// animation only (audio bars, mascot).
     anim_interval: u32,
     /// Last window region applied, to skip redundant SetWindowRgn calls.
-    last_region: (i32, i32, i32),
+    last_region: (i32, i32, i32, i32),
     /// True while hidden because a fullscreen app (game, video, slideshow) is in front.
     hidden_for_fullscreen: bool,
     hovering: bool,
@@ -261,6 +265,8 @@ struct App {
     hotkeys: bool,
     desktop_clock: Option<DesktopClock>,
     background: Background,
+    appearance: Appearance,
+    acrylic_requested: bool,
     /// False until the user picked a background: the Overview then shows the
     /// one-time style picker instead of the cards.
     background_chosen: bool,
@@ -300,17 +306,12 @@ impl App {
     }
 
     fn panel_left(&self, width: f32) -> f32 {
-        const EDGE_INSET: f32 = 28.0;
+        const EDGE_INSET: f32 = 12.0;
         match self.geometry.position {
             Position::Left => EDGE_INSET,
             Position::Center => (theme::WINDOW_W - width) / 2.0,
             Position::Right => theme::WINDOW_W - width - EDGE_INSET,
         }
-    }
-
-    /// Height-based expansion (0 collapsed .. 1 expanded) used for the corner radii.
-    fn height_t(&self) -> f32 {
-        ((self.height.value - theme::COLLAPSED_H) / (theme::EXPANDED_H - theme::COLLAPSED_H)).max(0.0)
     }
 
     /// Picks the notch size for the current state and animates toward it.
@@ -386,6 +387,9 @@ impl App {
     }
 
     fn activity_animating(&self) -> bool {
+        if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+            return false;
+        }
         self.expand.target < 0.5 && self.activity.is_some_and(|i| self.pages[i].activity_animating())
     }
 
@@ -435,6 +439,7 @@ impl App {
             || self.geometry.top_margin != settings.geometry.top_margin
             || self.monitor != settings.monitor;
         self.geometry = settings.geometry;
+        self.appearance = settings.appearance;
         self.monitor = settings.monitor;
         self.always_on_top = settings.always_on_top;
         self.hide_in_fullscreen = settings.hide_in_fullscreen;
@@ -546,7 +551,7 @@ impl App {
                         let old_hwnd = std::mem::replace(&mut self.gfx_hwnd, hwnd);
                         self.gfx = gfx;
                         self.scale = scale;
-                        self.last_region = (0, 0, 0);
+                        self.last_region = (0, 0, 0, 0);
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = DestroyWindow(old_hwnd);
                     } else {
@@ -829,20 +834,54 @@ impl App {
 
     fn update_region(&mut self) {
         let p = self.panel();
-        let (_, ear) = corner_radii(self.height_t());
+        let style = self.background_preview.unwrap_or(self.background);
+        let pad = if self.appearance.glass && style != Background::Solid { 6.0 } else { 1.0 };
         let s = self.scale;
-        let left = ((p.x - ear - 1.0) * s).floor() as i32;
-        let right = ((p.right() + ear + 1.0) * s).ceil() as i32;
-        let bottom = ((p.bottom() + 1.0) * s).ceil() as i32;
+        let left = ((p.x - pad) * s).floor() as i32;
+        let right = ((p.right() + pad) * s).ceil() as i32;
+        let bottom = ((p.bottom() + pad + 1.0) * s).ceil() as i32;
+        let diameter = (2.0 * (capsule_radius(p.h, self.expand.value) + pad) * s).round() as i32;
+        let bounds = (left, right, bottom, diameter);
         // SetWindowRgn makes DWM recompose the window; skip it when nothing changed
         // (ambient animations redraw every frame without resizing).
-        if (left, right, bottom) == self.last_region {
+        if bounds == self.last_region {
             return;
         }
-        self.last_region = (left, right, bottom);
         unsafe {
-            let rgn = CreateRectRgn(left, 0, right, bottom);
-            SetWindowRgn(self.hwnd, rgn, true);
+            let rgn = CreateRoundRectRgn(left, 0, right + 1, bottom + 1, diameter, diameter);
+            if !rgn.is_invalid() {
+                if SetWindowRgn(self.hwnd, rgn, true) == 0 {
+                    let _ = DeleteObject(rgn);
+                } else {
+                    self.last_region = bounds;
+                }
+            }
+        }
+    }
+
+    fn apply_acrylic(&mut self, enable: bool) {
+        if self.acrylic_requested == enable {
+            return;
+        }
+        self.acrylic_requested = enable;
+        let backdrop = if enable { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+        unsafe {
+            // Older Windows versions keep the DirectComposition translucent surface.
+            if enable {
+                let dark = BOOL(1);
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    std::ptr::from_ref(&dark).cast(),
+                    std::mem::size_of_val(&dark) as u32,
+                );
+            }
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_ref(&backdrop).cast(),
+                std::mem::size_of_val(&backdrop) as u32,
+            );
         }
     }
 
@@ -865,6 +904,7 @@ impl App {
             }
             if fullscreen {
                 self.dismiss(false);
+                self.apply_acrylic(false);
             } else {
                 self.redraw();
             }
@@ -947,11 +987,16 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(1.0 / 30.0);
         self.last_frame = now;
-        let a = self.expand.step(dt) | self.width.step(dt) | self.height.step(dt) | self.peek_t.step(dt);
-        let b = self.page_shift.step(dt);
-        let c = self.step_mascot();
+        let (a, b, c) = if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+            for spring in [&mut self.expand, &mut self.width, &mut self.height, &mut self.peek_t, &mut self.page_shift] {
+                spring.snap(spring.target);
+            }
+            (false, false, false)
+        } else {
+            let size = self.expand.step(dt) | self.width.step(dt) | self.height.step(dt) | self.peek_t.step(dt);
+            (size, self.page_shift.step(dt), self.step_mascot())
+        };
         let d = self.activity_animating();
-        self.update_region();
         self.redraw();
         if !a && !b && !c && !d {
             self.animating = false;
@@ -969,9 +1014,26 @@ impl App {
         if self.hidden_for_fullscreen {
             return;
         }
+        self.update_region();
         let panel = self.panel();
         let t = self.expand.value;
-        let ht = self.height_t();
+        let radius = capsule_radius(panel.h, t);
+        let requested_bg = self.background_preview.unwrap_or(self.background);
+        let shown_bg = if self.appearance.glass { requested_bg } else { Background::Solid };
+        self.apply_acrylic(shown_bg == Background::Glass && self.expand.target > 0.5);
+        let glass = shown_bg != Background::Solid;
+        let opacity = if glass {
+            self.appearance.opacity.map_or(shown_bg.opacity(), |value| f32::from(value) / 100.0)
+        } else {
+            1.0
+        };
+        let bg_alpha = ada_core::anim::lerp(opacity.max(0.89), opacity, t.clamp(0.0, 1.0));
+        let (glow, reduce_motion) = (self.appearance.glow && glass, self.appearance.reduce_motion);
+        let accent = match self.appearance.accent {
+            Accent::Cyan => Color::rgba(0.36, 0.86, 0.98, 1.0),
+            Accent::Blue => Color::rgba(0.43, 0.64, 1.0, 1.0),
+            Accent::Violet => Color::rgba(0.72, 0.60, 1.0, 1.0),
+        };
         let peek_t = self.peek_t.value;
         let activity = self.activity;
         let minimal = self.minimal;
@@ -997,15 +1059,16 @@ impl App {
         // The calendar card shows the weather in its corner unless weather has its own card.
         let weather_has_card = weather.is_some_and(|w| cards.iter().any(|(i, _)| *i == w));
         let picker_tiles = if picker { self.picker_tiles() } else { Vec::new() };
-        let shown_bg = self.background_preview.unwrap_or(self.background);
-        // Solid while collapsed, fading to the chosen opacity as the panel opens.
-        let bg_alpha = 1.0 + (shown_bg.opacity() - 1.0) * t.clamp(0.0, 1.0);
         let mascot = &self.mascot;
         let pages = &mut self.pages;
 
         let _ = self.gfx.frame(|ctx| {
-            let (bottom, ear) = corner_radii(ht);
-            ctx.fill_notch(panel, bottom, ear, theme::BG.with_alpha(bg_alpha));
+            if glass {
+                let shadow = Rect::new(panel.x - 4.0, panel.y + 2.0, panel.w + 8.0, panel.h + 3.0);
+                ctx.fill_rect(shadow, radius + 3.0, Color::rgba(0.0, 0.0, 0.0, 0.19));
+            }
+            ctx.fill_rect(panel, radius, Color::rgba(0.035, 0.044, 0.064, bg_alpha));
+            ctx.stroke_rect(panel, radius, accent.with_alpha(if glass { 0.26 } else { 0.16 }), 1.0, false);
 
             let st = unsafe { GetLocalTime() };
             let clock = format!("{:02}:{:02}", st.wHour, st.wMinute);
@@ -1017,9 +1080,17 @@ impl App {
                 if let Some(i) = activity {
                     pages[i].draw_activity(ctx, panel);
                 } else {
-                    mascot.draw(ctx, panel);
+                    let visibility = if reduce_motion { 0.0 } else {
+                        mascot.draw(ctx, panel);
+                        mascot.visibility()
+                    };
+                    ctx.opacity = collapsed_alpha * (1.0 - visibility);
+                    let indicator = Point { x: panel.right() - 17.0, y: panel.center().y };
+                    if glow {
+                        ctx.glow_ellipse(indicator, 10.0, 10.0, accent.with_alpha(0.31), accent.with_alpha(0.0));
+                    }
+                    ctx.fill_circle(indicator, 2.4, accent);
                     if !minimal {
-                        ctx.opacity = collapsed_alpha * (1.0 - mascot.visibility());
                         draw_battery(ctx, Point { x: panel.x + 18.0, y: panel.h / 2.0 }, battery);
                         ctx.text(&clock, panel, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center));
                     }
@@ -1461,6 +1532,9 @@ impl App {
     /// Polls idle time twice a second while no animation is running, so the
     /// mascot can appear after 15 s of inactivity.
     fn on_mascot_timer(&mut self) {
+        if self.appearance.reduce_motion || self.hidden_for_fullscreen {
+            return;
+        }
         if !self.animating && self.step_mascot() {
             self.start_animation();
         }
@@ -1556,13 +1630,9 @@ impl App {
     }
 }
 
-/// (bottom corner radius, top ear radius) for an expansion `t` (may overshoot 0..1).
-fn corner_radii(t: f32) -> (f32, f32) {
-    let t = t.max(0.0);
-    (
-        theme::BOTTOM_RADIUS_BASE + theme::BOTTOM_RADIUS_GROWTH * t,
-        theme::EAR_RADIUS_BASE + theme::EAR_RADIUS_GROWTH * t,
-    )
+fn capsule_radius(height: f32, expansion: f32) -> f32 {
+    let half_height = height / 2.0;
+    ada_core::anim::lerp(half_height, half_height.min(22.0), expansion.clamp(0.0, 1.0))
 }
 
 /// Routes OLE drag-and-drop callbacks (UI thread) to the shell. They arrive
@@ -1973,7 +2043,7 @@ pub fn run() -> Result<()> {
             last_frame: Instant::now(),
             animating: false,
             anim_interval: 0,
-            last_region: (0, 0, 0),
+            last_region: (0, 0, 0, 0),
             hidden_for_fullscreen: false,
             hovering: false,
             expand_on_hover: false,
@@ -2000,6 +2070,8 @@ pub fn run() -> Result<()> {
             pinned: false,
             card_hover: None,
             background: Background::DEFAULT,
+            appearance: Appearance::default(),
+            acrylic_requested: false,
             background_chosen: true,
             background_preview: None,
             picker_open: false,

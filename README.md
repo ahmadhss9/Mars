@@ -16,4 +16,6 @@ Click the island to open it, then click outside or press Escape to close it. Tur
 
 In Settings, choose top-left, top-center or top-right placement. You can adjust the top margin and collapsed size, disable always-on-top, or keep the island visible during fullscreen. Choose the display from **Notch monitor** in the tray menu.
 
+Choose **Glass** for an acrylic backdrop where Windows supports it, **Translucent** for tint and transparency, or **Solid** for an opaque surface. **Glass effects** controls transparency and glow across those styles. Settings also offers accent color, opacity and reduced motion.
+
 The [development roadmap](docs/mars-roadmap.md) tracks the MARS island, media and dashboard work. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Ada and third-party attribution.

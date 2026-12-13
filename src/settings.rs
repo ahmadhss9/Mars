@@ -15,10 +15,13 @@ const CHECK_FOR_UPDATES: Flag = Flag { label: "Check for updates", key: "updates
 const EXPAND_ON_HOVER: Flag = Flag { label: "Expand on hover", key: "expand_on_hover", default_on: false };
 const ALWAYS_ON_TOP: Flag = Flag { label: "Always on top", key: "always_on_top", default_on: true };
 const HIDE_IN_FULLSCREEN: Flag = Flag { label: "Hide in fullscreen", key: "hide_in_fullscreen", default_on: true };
+const GLASS_EFFECTS: Flag = Flag { label: "Glass effects", key: "glass_effects", default_on: true };
+const ACCENT_GLOW: Flag = Flag { label: "Accent glow", key: "accent_glow", default_on: true };
+const REDUCE_MOTION: Flag = Flag { label: "Reduce motion", key: "reduce_motion", default_on: false };
 
 pub const FLAGS: &[Flag] = &[
     EXPAND_ON_HOVER, ALWAYS_ON_TOP, HIDE_IN_FULLSCREEN, MASCOT, MINIMAL, DESKTOP_CLOCK,
-    HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES,
+    HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES, GLASS_EFFECTS, ACCENT_GLOW, REDUCE_MOTION,
 ];
 
 pub const CHOICES: &[Choice] = &[
@@ -52,6 +55,18 @@ pub const CHOICES: &[Choice] = &[
         options: &[("auto", "Auto"), ("24", "24"), ("30", "30"), ("36", "36"), ("44", "44")],
         default: "auto",
     },
+    Choice {
+        label: "Accent color",
+        key: "island_accent",
+        options: &[("cyan", "Cyan"), ("blue", "Blue"), ("violet", "Violet")],
+        default: "cyan",
+    },
+    Choice {
+        label: "Glass opacity",
+        key: "glass_opacity",
+        options: &[("auto", "Auto"), ("50", "50%"), ("65", "65%"), ("80", "80%"), ("95", "95%")],
+        default: "auto",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +88,34 @@ pub struct IslandGeometry {
 impl Default for IslandGeometry {
     fn default() -> Self {
         Self { position: Position::Center, top_margin: 8, width: None, height: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Accent {
+    Cyan,
+    Blue,
+    Violet,
+}
+
+#[derive(Clone, Copy)]
+pub struct Appearance {
+    pub glass: bool,
+    pub glow: bool,
+    pub reduce_motion: bool,
+    pub accent: Accent,
+    pub opacity: Option<u16>,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            glass: GLASS_EFFECTS.default_on,
+            glow: ACCENT_GLOW.default_on,
+            reduce_motion: REDUCE_MOTION.default_on,
+            accent: Accent::Cyan,
+            opacity: None,
+        }
     }
 }
 
@@ -122,6 +165,7 @@ pub struct Settings {
     pub always_on_top: bool,
     pub hide_in_fullscreen: bool,
     pub geometry: IslandGeometry,
+    pub appearance: Appearance,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
     pub overview_cards: Option<Vec<String>>,
@@ -166,6 +210,17 @@ impl Settings {
                 top_margin: number("island_margin", 0, 100).unwrap_or(IslandGeometry::default().top_margin),
                 width: number("island_width", 104, 360),
                 height: number("island_height", 24, 52),
+            },
+            appearance: Appearance {
+                glass: flag(GLASS_EFFECTS),
+                glow: flag(ACCENT_GLOW),
+                reduce_motion: flag(REDUCE_MOTION),
+                accent: match values.get("island_accent").map(String::as_str) {
+                    Some("blue") => Accent::Blue,
+                    Some("violet") => Accent::Violet,
+                    _ => Accent::Cyan,
+                },
+                opacity: number("glass_opacity", 45, 100),
             },
             background: values.get(BACKGROUND_KEY).and_then(|value| Background::ALL.into_iter().find(|bg| bg.key() == value)),
             disabled: list(pages::DISABLED_KEY).unwrap_or_default(),

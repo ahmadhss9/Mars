@@ -21,12 +21,6 @@ pub const MINIMAL_H: f32 = 24.0;
 /// Size while showing a peek (notification, timer finished, ...).
 pub const PEEK_W: f32 = 360.0;
 pub const PEEK_H: f32 = 64.0;
-/// Bottom corner radius = BASE + GROWTH * expansion (clamped to half the size).
-pub const BOTTOM_RADIUS_BASE: f32 = 14.0;
-pub const BOTTOM_RADIUS_GROWTH: f32 = 18.0;
-/// Concave top "ear" radius = BASE + GROWTH * expansion.
-pub const EAR_RADIUS_BASE: f32 = 10.0;
-pub const EAR_RADIUS_GROWTH: f32 = 12.0;
 /// Size springs (stiffness 230, damping 19 - a visible bounce).
 pub const SIZE_STIFFNESS: f32 = 230.0;
 pub const SIZE_DAMPING: f32 = 19.0;
