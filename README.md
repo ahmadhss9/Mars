@@ -12,7 +12,8 @@ Get the [latest release](https://github.com/ahmadhss9/Mars/releases/latest) for 
 
 - Click the island to open it. Click outside or press Escape to close it. Enable **Expand on hover** if you prefer hover.
 - Open the **MARS Dashboard** from the Start menu, by launching `mars.exe`, or with **Open MARS** in the tray. Use the sidebar to navigate settings.
-- Use **Island** to set position, size, margin, expansion, always-on-top, and fullscreen behavior. Pick a display from the tray. Use **Appearance** to change the backdrop, opacity, accent, and glow.
+- Use **Island** to choose a startup position, size, top margin, expansion, always-on-top, and fullscreen behavior. Drag the collapsed island or the expanded panel’s title to move it while MARS is running. Use **Return to startup position** to put it back, or restart MARS. Pick a startup display from the tray.
+- Use **Appearance** to change the backdrop, opacity, accent, and glow.
 - Use **Widgets** to enable and reorder island pages, or pause optional widgets. Clipboard, notifications, and camera or microphone status require opt-in.
 - Use **Startup & background** to manage sign-in, close-to-tray behavior, and island visibility. Use **Performance** to see CPU and memory usage and reduce motion.
 - Use **General** to back up, restore, or reset preferences and enable the local diagnostic log.

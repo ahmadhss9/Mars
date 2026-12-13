@@ -101,6 +101,7 @@ jobs:
           $upgrades = @{
             '0.2.0' = @{ Version = '0.1.0'; Hash = '8452c314977b34c7ea66f8e99662fdfb913343a202da45312b9f0796e57812d8' }
             '0.2.1' = @{ Version = '0.2.0'; Hash = '21df0b1dde1731d46aef4f6d901d581c53e6a432c8df311ee019908e0bdb1bfc' }
+            '0.2.2' = @{ Version = '0.2.1'; Hash = 'dc3dd301d5a5d76dc31694ca7adb51bc11d7af5d33a5091b5c92534657e3d9b3' }
           }
           $previous = $upgrades[$env:MARS_VERSION]
           if ($previous) {

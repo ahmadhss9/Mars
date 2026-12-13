@@ -1,6 +1,6 @@
 [package]
 name = "mars"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "A native Windows desktop island"
 repository = "https://github.com/ahmadhss9/Mars"
