@@ -9,10 +9,6 @@ use std::time::Instant;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE,
-};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop};
@@ -284,7 +280,6 @@ struct App {
     desktop_clock: Option<DesktopClock>,
     background: Background,
     appearance: Appearance,
-    acrylic_requested: bool,
     /// False until the user picked a background: the Overview then shows the
     /// one-time style picker instead of the cards.
     background_chosen: bool,
@@ -905,7 +900,7 @@ impl App {
     fn update_region(&mut self) {
         let p = self.panel();
         let style = self.background_preview.unwrap_or(self.background);
-        let pad = if self.appearance.glass && style != Background::Solid { 6.0 } else { 1.0 };
+        let pad = if self.appearance.glass && style == Background::Translucent { 6.0 } else { 1.0 };
         let s = self.scale;
         let left = ((p.x - pad) * s).floor() as i32;
         let right = ((p.right() + pad) * s).ceil() as i32;
@@ -926,32 +921,6 @@ impl App {
                     self.last_region = bounds;
                 }
             }
-        }
-    }
-
-    fn apply_acrylic(&mut self, enable: bool) {
-        if self.acrylic_requested == enable {
-            return;
-        }
-        self.acrylic_requested = enable;
-        let backdrop = if enable { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
-        unsafe {
-            // Older Windows versions keep the DirectComposition translucent surface.
-            if enable {
-                let dark = BOOL(1);
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    std::ptr::from_ref(&dark).cast(),
-                    std::mem::size_of_val(&dark) as u32,
-                );
-            }
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                std::ptr::from_ref(&backdrop).cast(),
-                std::mem::size_of_val(&backdrop) as u32,
-            );
         }
     }
 
@@ -978,7 +947,6 @@ impl App {
             } else {
                 self.hovering = false;
                 self.dismiss(false);
-                self.apply_acrylic(false);
             }
         }
         unsafe {
@@ -1125,7 +1093,6 @@ impl App {
         let radius = capsule_radius(panel.h, t);
         let requested_bg = self.background_preview.unwrap_or(self.background);
         let shown_bg = if self.appearance.glass { requested_bg } else { Background::Solid };
-        self.apply_acrylic(shown_bg == Background::Glass && self.expand.target > 0.5);
         let glass = shown_bg != Background::Solid;
         let opacity = if glass {
             self.appearance.opacity.map_or(shown_bg.opacity(), |value| f32::from(value) / 100.0)
@@ -1170,11 +1137,20 @@ impl App {
         let pages = &mut self.pages;
 
         let _ = self.gfx.frame(|ctx| {
-            if glass {
+            if shown_bg == Background::Translucent {
                 let shadow = Rect::new(panel.x - 4.0, panel.y + 2.0, panel.w + 8.0, panel.h + 3.0);
                 ctx.fill_rect(shadow, radius + 3.0, Color::rgba(0.0, 0.0, 0.0, 0.19));
             }
-            ctx.fill_rect(panel, radius, Color::rgba(0.035, 0.044, 0.064, bg_alpha));
+            let base = Color::rgba(0.035, 0.044, 0.064, bg_alpha);
+            if shown_bg == Background::Glass {
+                // A window-wide DWM acrylic backdrop shows through the transparent
+                // margins of this composition surface. Keep the tint on the capsule.
+                ctx.fill_rect_gradient(panel, radius, Point { x: panel.x, y: panel.y },
+                    Point { x: panel.x, y: panel.bottom() },
+                    &[(0.0, Color::rgba(0.16, 0.18, 0.22, bg_alpha)), (0.62, base), (1.0, base)]);
+            } else {
+                ctx.fill_rect(panel, radius, base);
+            }
             ctx.stroke_rect(panel, radius, accent.with_alpha(if glass { 0.26 } else { 0.16 }), 1.0, false);
 
             let st = unsafe { GetLocalTime() };
@@ -2226,7 +2202,6 @@ pub fn run() -> Result<()> {
             card_hover: None,
             background: Background::DEFAULT,
             appearance: Appearance::default(),
-            acrylic_requested: false,
             background_chosen: true,
             background_preview: None,
             picker_open: false,
