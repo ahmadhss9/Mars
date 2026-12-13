@@ -28,6 +28,17 @@ cargo test --locked
 
 MARS stores settings in `%APPDATA%\MARS` and machine-local data in `%LOCALAPPDATA%\MARS`.
 
+## Smart Media in the current source build
+
+Open **Media** from the island and click **Auto** to choose a playback session. Select **Automatic** to follow Windows again. If the selected session closes, MARS returns to automatic selection. The Media page enables play/pause, previous, next, stop, seeking, shuffle, and repeat as each session exposes them. Drag the progress handle to seek.
+
+To customize automatic selection, add these optional keys to `%APPDATA%\MARS\settings.txt` and restart MARS. Use the app names shown in the source picker or Windows application IDs. Entries are case-insensitive.
+
+```ini
+media_preferred_app=Spotify
+media_excluded_apps=VLC media player,Microsoft Edge
+```
+
 ## License
 
 See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing and attribution.

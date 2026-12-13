@@ -15,6 +15,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use super::{images, source_label};
+use crate::store::{self, SETTINGS_FILE};
 
 pub(super) type SessionId = u64;
 
@@ -28,6 +29,7 @@ pub(super) struct Source {
 struct Entry {
     source: Source,
     session: Session,
+    app_id: String,
 }
 
 #[derive(Default)]
@@ -36,9 +38,20 @@ pub(super) struct Sessions {
     next_id: SessionId,
     current: Option<SessionId>,
     apps: HashMap<String, (String, Option<images::Image>)>,
+    policy: Policy,
 }
 
 impl Sessions {
+    pub fn load() -> Self {
+        let settings = store::read_kv(SETTINGS_FILE);
+        let preferred = settings.get("media_preferred_app").filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_lowercase());
+        let excluded = settings.get("media_excluded_apps").map_or_else(Vec::new, |list| {
+            list.split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_lowercase).collect()
+        });
+        Self { policy: Policy { preferred, excluded }, ..Self::default() }
+    }
+
     pub fn refresh(&mut self, manager: &Manager) {
         let current = manager.GetCurrentSession().ok();
         if let Ok((list, count)) = manager.GetSessions().and_then(|list| list.Size().map(|count| (list, count))) {
@@ -54,13 +67,20 @@ impl Sessions {
                 if self.entries.iter().any(|entry| entry.session == session) {
                     continue;
                 }
-                self.next_id += 1;
                 let app = session.SourceAppUserModelId().unwrap_or_default();
-                if self.apps.len() >= 32 && !self.apps.contains_key(&app.to_string_lossy()) {
+                let app_id = app.to_string_lossy();
+                if self.policy.excludes(&app_id, &source_label(&app_id)) {
+                    continue;
+                }
+                if self.apps.len() >= 32 && !self.apps.contains_key(&app_id) {
                     self.apps.clear();
                 }
-                let (label, icon) = self.apps.entry(app.to_string_lossy()).or_insert_with(|| app_identity(&app)).clone();
-                self.entries.push(Entry { source: Source { id: self.next_id, label, icon }, session });
+                let (label, icon) = self.apps.entry(app_id.clone()).or_insert_with(|| app_identity(&app)).clone();
+                if self.policy.excludes(&app_id, &label) {
+                    continue;
+                }
+                self.next_id += 1;
+                self.entries.push(Entry { source: Source { id: self.next_id, label, icon }, session, app_id });
             }
         }
         self.current = current.and_then(|current| {
@@ -73,13 +93,41 @@ impl Sessions {
     }
 
     pub fn active(&self, selection: Option<SessionId>) -> Option<(SessionId, &Session)> {
-        let id = selection.filter(|id| self.contains(*id)).or(self.current)
-            .or_else(|| self.entries.first().map(|entry| entry.source.id))?;
-        self.entries.iter().find(|entry| entry.source.id == id).map(|entry| (id, &entry.session))
+        let entry = selection.and_then(|id| self.entries.iter().find(|entry| entry.source.id == id))
+            .or_else(|| self.automatic())?;
+        Some((entry.source.id, &entry.session))
+    }
+
+    fn automatic(&self) -> Option<&Entry> {
+        let current = self.current.and_then(|id| self.entries.iter().find(|entry| entry.source.id == id));
+        if let Some(preferred) = &self.policy.preferred {
+            let matches = |entry: &&Entry| Policy::matches(preferred, &entry.app_id, &entry.source.label);
+            if let Some(entry) = current.filter(matches).or_else(|| self.entries.iter().find(matches)) {
+                return Some(entry);
+            }
+        }
+        current.or_else(|| self.entries.first())
     }
 
     pub fn contains(&self, id: SessionId) -> bool {
         self.entries.iter().any(|entry| entry.source.id == id)
+    }
+}
+
+#[derive(Default)]
+struct Policy {
+    preferred: Option<String>,
+    excluded: Vec<String>,
+}
+
+impl Policy {
+    fn excludes(&self, app_id: &str, app_name: &str) -> bool {
+        self.excluded.iter().any(|excluded| Self::matches(excluded, app_id, app_name))
+    }
+
+    fn matches(value: &str, app_id: &str, app_name: &str) -> bool {
+        value == app_id.to_lowercase() || value == app_name.to_lowercase()
+            || value == source_label(app_id).to_lowercase()
     }
 }
 
@@ -117,4 +165,17 @@ fn app_identity(id: &HSTRING) -> (String, Option<images::Image>) {
     }
 
     (name.filter(|name| !name.is_empty()).unwrap_or_else(|| source_label(&app_id)), icon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policy;
+
+    #[test]
+    fn rules_match_app_ids_and_readable_names() {
+        let policy = Policy { preferred: None, excluded: vec!["spotify.exe".into(), "google chrome".into()] };
+        assert!(policy.excludes("Spotify.exe", "Spotify"));
+        assert!(policy.excludes("Chrome.App.123", "Chrome"));
+        assert!(!policy.excludes("MSEdge", "Microsoft Edge"));
+    }
 }

@@ -279,7 +279,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         .ok();
 
     let mut state = WorkerState {
-        sessions: Sessions::default(),
+        sessions: Sessions::load(),
         selection: None,
         sent_sources: Default::default(),
         sub: None,
@@ -993,7 +993,7 @@ impl MediaPage {
                     source.label.clone()
                 }
             } else {
-                "Automatic · follows Windows".into()
+                "Automatic".into()
             };
             let label_x = if let Some(id) = id {
                 let icon = Rect::new(row.x + 8.0, row.center().y - 6.0, 12.0, 12.0);
