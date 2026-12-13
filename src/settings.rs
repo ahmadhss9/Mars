@@ -12,8 +12,9 @@ const MINIMAL: Flag = Flag { label: "Minimal notch", key: "minimal", default_on:
 const DESKTOP_CLOCK: Flag = Flag { label: "Desktop clock", key: "desktopclock", default_on: false };
 const HIDE_FROM_CAPTURE: Flag = Flag { label: "Hide from screen sharing", key: "nocapture", default_on: true };
 const CHECK_FOR_UPDATES: Flag = Flag { label: "Check for updates", key: "updates", default_on: true };
+const EXPAND_ON_HOVER: Flag = Flag { label: "Expand on hover", key: "expand_on_hover", default_on: false };
 
-pub const FLAGS: &[Flag] = &[MASCOT, MINIMAL, DESKTOP_CLOCK, HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES];
+pub const FLAGS: &[Flag] = &[EXPAND_ON_HOVER, MASCOT, MINIMAL, DESKTOP_CLOCK, HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES];
 
 pub const CHOICES: &[Choice] = &[Choice {
     label: "Background",
@@ -64,6 +65,7 @@ pub struct Settings {
     pub desktop_clock: bool,
     pub hide_from_capture: bool,
     pub check_for_updates: bool,
+    pub expand_on_hover: bool,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
     pub overview_cards: Option<Vec<String>>,
@@ -93,6 +95,7 @@ impl Settings {
             desktop_clock: flag(DESKTOP_CLOCK),
             hide_from_capture: flag(HIDE_FROM_CAPTURE),
             check_for_updates: flag(CHECK_FOR_UPDATES),
+            expand_on_hover: flag(EXPAND_ON_HOVER),
             background: values.get(BACKGROUND_KEY).and_then(|value| Background::ALL.into_iter().find(|bg| bg.key() == value)),
             disabled: list(pages::DISABLED_KEY).unwrap_or_default(),
             overview_cards: list(CARDS_KEY),

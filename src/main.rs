@@ -3,6 +3,7 @@
 mod desktop_clock;
 mod droptarget;
 mod identity;
+mod island_input;
 mod mascot;
 mod notch_theme;
 mod settings;

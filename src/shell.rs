@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::desktop_clock::DesktopClock;
 use crate::droptarget::{self, DropData, DropHandler};
 use crate::identity;
+use crate::island_input::{self, WM_ISLAND_DISMISS};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
 use crate::settings::{self, Background, Settings};
@@ -194,6 +195,8 @@ struct App {
     /// True while hidden because a fullscreen app (game, video, slideshow) is in front.
     hidden_for_fullscreen: bool,
     hovering: bool,
+    expand_on_hover: bool,
+    opened_by_click: bool,
     keyboard: bool,
     pages: Vec<Box<dyn Page>>,
     /// Feature id of each entry in `pages` (same order).
@@ -333,7 +336,7 @@ impl App {
                 while self.peeks.len() > 1 {
                     self.peeks.pop_front();
                 }
-                if !self.hovering && !self.keyboard && !self.dragging && !self.cursor_inside() {
+                if !self.opened_by_click && !self.hovering && !self.keyboard && !self.dragging && !self.cursor_inside() {
                     self.set_expanded(false);
                 }
             }
@@ -386,6 +389,7 @@ impl App {
         self.mascot_enabled = settings.mascot;
         self.minimal = settings.minimal;
         self.updates_enabled = settings.check_for_updates;
+        self.expand_on_hover = settings.expand_on_hover;
         self.background_chosen = settings.background.is_some();
         self.background = settings.background.unwrap_or(Background::DEFAULT);
         self.background_preview = None;
@@ -839,16 +843,33 @@ impl App {
         let target = if expanded { 1.0 } else { 0.0 };
         if self.expand.target != target {
             self.expand.target = target;
+            island_input::watch(expanded.then_some(self.hwnd));
             self.start_animation();
         }
         self.update_targets();
         if !expanded {
+            self.opened_by_click = false;
             self.picker_open = false;
             self.card_editing = false;
             self.background_preview = None;
             self.set_page_hotkeys(false);
             self.show_next_peek();
         }
+    }
+
+    fn dismiss(&mut self, escape: bool) {
+        if self.expand.target <= 0.5 {
+            return;
+        }
+        if self.keyboard {
+            let page = &mut self.pages[self.current];
+            if escape {
+                page.on_key(VK_ESCAPE.0);
+            }
+            page.on_focus_lost();
+            self.keyboard = false;
+        }
+        self.set_expanded(false);
     }
 
     fn go_to(&mut self, index: usize) {
@@ -1139,9 +1160,13 @@ impl App {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
             }
-            self.set_expanded(true);
+            if self.expand_on_hover {
+                self.set_expanded(true);
+            }
         }
-        self.set_page_hotkeys(true);
+        if self.expand.target > 0.5 {
+            self.set_page_hotkeys(true);
+        }
         if self.is_expanded() && self.page_mouse(Mouse::Move(pt)) && !self.animating {
             self.redraw();
         }
@@ -1171,12 +1196,17 @@ impl App {
             return;
         }
         self.set_page_hotkeys(false);
-        if !self.keyboard && !self.dragging && !self.pinned && !self.pages[self.current].editing() {
+        if !self.opened_by_click && !self.keyboard && !self.dragging && !self.pinned && !self.pages[self.current].editing() {
             self.set_expanded(false);
         }
     }
 
     fn on_button(&mut self, pt: Point, down: bool, double: bool) {
+        if down && self.expand.target <= 0.5 && self.panel().contains(pt) {
+            self.opened_by_click = true;
+            self.set_expanded(true);
+            return;
+        }
         if !self.is_expanded() {
             return;
         }
@@ -1304,7 +1334,7 @@ impl App {
         }
         self.keyboard = false;
         self.pages[self.current].on_focus_lost();
-        if !self.hovering && !self.pinned {
+        if !self.opened_by_click && !self.hovering && !self.pinned {
             self.set_expanded(false);
         }
         if !self.animating {
@@ -1319,6 +1349,10 @@ impl App {
     }
 
     fn on_key(&mut self, vk: u16) {
+        if vk == VK_ESCAPE.0 {
+            self.dismiss(true);
+            return;
+        }
         if !self.keyboard {
             return;
         }
@@ -1738,6 +1772,7 @@ fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_DESTROY {
+        island_input::watch(None);
         unsafe {
             let _ = RevokeDragDrop(hwnd);
             remove_tray_icon(hwnd);
@@ -1782,6 +1817,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             WM_KEYDOWN => app.on_key(wparam.0 as u16),
+            WM_ISLAND_DISMISS => app.dismiss(wparam.0 != 0),
             WM_KILLFOCUS => app.end_keyboard(),
             WM_DROPFILES => app.on_drop(dropped_paths(HDROP(wparam.0 as _))),
             WM_DISPLAYCHANGE | WM_DPICHANGED => app.place_window(),
@@ -1798,7 +1834,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                     app.show_tray_menu();
                 } else if event == WM_LBUTTONUP {
-                    app.set_expanded(app.expand.target < 0.5);
+                    if app.expand.target > 0.5 {
+                        app.dismiss(false);
+                    } else {
+                        app.opened_by_click = true;
+                        app.set_expanded(true);
+                    }
                 }
             }
             _ => return None,
@@ -1875,6 +1916,8 @@ pub fn run() -> Result<()> {
             last_region: (0, 0, 0),
             hidden_for_fullscreen: false,
             hovering: false,
+            expand_on_hover: false,
+            opened_by_click: false,
             keyboard: false,
             pages: Vec::new(),
             page_ids: Vec::new(),

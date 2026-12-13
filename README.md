@@ -12,6 +12,6 @@ cargo test --locked
 .\target\release\mars.exe
 ```
 
-Hover over the island to open its controls and settings. Right-click the MARS tray icon for monitor, appearance, startup and exit options. Settings are stored in `%APPDATA%\MARS`, and machine-local data uses `%LOCALAPPDATA%\MARS`.
+Click the island to open it, then click outside or press Escape to close it. Turn on **Expand on hover** in Settings if you prefer hover. Right-click the MARS tray icon for monitor, appearance, startup and exit options. Settings are stored in `%APPDATA%\MARS`, and machine-local data uses `%LOCALAPPDATA%\MARS`.
 
 The [development roadmap](docs/mars-roadmap.md) tracks the MARS island, media and dashboard work. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Ada and third-party attribution.
