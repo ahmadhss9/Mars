@@ -1479,7 +1479,7 @@ impl App {
                     self.set_setting("minimal", value);
                 }
                 MENU_EXIT => {
-                    let _ = DestroyWindow(self.hwnd);
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 id if (MENU_BG_FIRST..MENU_BG_FIRST + BACKGROUNDS.len()).contains(&id) => {
                     self.set_setting(BG_KEY, BACKGROUNDS[id - MENU_BG_FIRST].0);
@@ -1770,6 +1770,14 @@ fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        unsafe {
+            let _ = RevokeDragDrop(hwnd);
+            remove_tray_icon(hwnd);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
     if matches!(msg, m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed)) {
         add_tray_icon(hwnd);
         return LRESULT(0);
@@ -1825,13 +1833,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 } else if event == WM_LBUTTONUP {
                     app.set_expanded(app.expand.target < 0.5);
                 }
-            }
-            WM_DESTROY => {
-                unsafe {
-                    let _ = RevokeDragDrop(hwnd);
-                }
-                remove_tray_icon(hwnd);
-                unsafe { PostQuitMessage(0) };
             }
             _ => return None,
         }
@@ -1965,11 +1966,20 @@ pub fn run() -> Result<()> {
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        Ok(())
+        let result = loop {
+            match GetMessageW(&mut msg, None, 0, 0).0 {
+                -1 => break Err(windows::core::Error::from_win32()),
+                0 => break Ok(()),
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+        // Release pages and graphics on the UI thread while OLE is still active.
+        let app = APP.with(|cell| cell.borrow_mut().take());
+        drop(app);
+        result
     }
 }
 
