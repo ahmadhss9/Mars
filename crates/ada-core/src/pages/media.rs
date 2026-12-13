@@ -8,6 +8,7 @@
 //! something plays.
 
 mod sessions;
+mod transport;
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -24,7 +25,7 @@ use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProps,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlayStatus, MediaPropertiesChangedEventArgs,
+    MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
@@ -35,6 +36,7 @@ use crate::pages::{Activity, Host, Mouse, Page};
 use crate::theme;
 use crate::worker::{self, Waker};
 use sessions::{SessionId, Sessions, Source};
+use transport::{Playback, SeekBounds, Transport};
 
 /// Collapsed notch width while the media activity is shown.
 const ACTIVITY_W: f32 = 230.0;
@@ -53,6 +55,10 @@ const GLYPH_PREV: &str = "\u{E892}";
 const GLYPH_NEXT: &str = "\u{E893}";
 const GLYPH_PLAY: &str = "\u{E768}";
 const GLYPH_PAUSE: &str = "\u{E769}";
+const GLYPH_STOP: &str = "\u{E71A}";
+const GLYPH_SHUFFLE: &str = "\u{E8B1}";
+const GLYPH_REPEAT: &str = "\u{E8EE}";
+const GLYPH_REPEAT_ONE: &str = "\u{E8ED}";
 const CARD_ACCENT: Color = Color::rgba(0.93, 0.30, 0.62, 1.0);
 
 // ---------------------------------------------------------------------------
@@ -101,7 +107,7 @@ struct Snapshot {
     artist: String,
     album: String,
     source: String,
-    playing: bool,
+    playback: Playback,
     /// Position in seconds at `sampled`.
     position: f32,
     /// Track length in seconds; 0 when unknown (live streams).
@@ -113,8 +119,8 @@ impl Snapshot {
     /// Position extrapolated to now while playing.
     fn position_now(&self) -> f32 {
         let mut pos = self.position;
-        if self.playing {
-            pos += self.sampled.elapsed().as_secs_f32();
+        if self.playback.playing {
+            pos += self.sampled.elapsed().as_secs_f32() * self.playback.rate;
         }
         if self.duration > 0.0 {
             pos = pos.min(self.duration);
@@ -128,19 +134,13 @@ enum Msg {
     Session(Option<Snapshot>),
     Art { key: u64, bytes: Vec<u8>, tint: Option<Color> },
     Lyrics { key: u64, lyrics: Lyrics },
+    ControlRejected(SessionId),
 }
 
 enum Cmd {
     Refresh,
     Select(Option<SessionId>),
     Control(SessionId, Transport),
-}
-
-#[derive(Clone, Copy)]
-enum Transport {
-    Toggle,
-    Next,
-    Prev,
 }
 
 fn track_key(session: SessionId, title: &str, artist: &str, album: &str) -> u64 {
@@ -292,8 +292,8 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
                 Cmd::Select(id) => state.selection = id.filter(|id| state.sessions.contains(*id)),
                 Cmd::Control(id, transport) => {
                     if let Some((active, session)) = state.sessions.active(state.selection) {
-                        if active == id {
-                            run_control(session, transport);
+                        if active == id && !transport::run(session, transport) {
+                            let _ = out.send(Msg::ControlRejected(id));
                         }
                     }
                 }
@@ -324,26 +324,6 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
     }
 }
 
-fn run_control(session: &Session, cmd: Transport) {
-    match cmd {
-        Transport::Toggle => {
-            if let Ok(op) = session.TryTogglePlayPauseAsync() {
-                let _ = op.get();
-            }
-        }
-        Transport::Next => {
-            if let Ok(op) = session.TrySkipNextAsync() {
-                let _ = op.get();
-            }
-        }
-        Transport::Prev => {
-            if let Ok(op) = session.TrySkipPreviousAsync() {
-                let _ = op.get();
-            }
-        }
-    }
-}
-
 /// Reads the current session and sends updates. Returns false when the page is gone.
 fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
     let session = state.sessions.active(state.selection).map(|(id, session)| (id, session.clone()));
@@ -365,12 +345,9 @@ fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, wak
     let artist = props.as_ref().map(|p| text(p.Artist())).unwrap_or_default();
     let album = props.as_ref().map(|p| text(p.AlbumTitle())).unwrap_or_default();
     let source = session.SourceAppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default();
-    let playing = session
-        .GetPlaybackInfo()
-        .and_then(|info| info.PlaybackStatus())
-        .map(|s| s == PlayStatus::Playing)
-        .unwrap_or(false);
-    let (position, duration) = read_timeline(&session, playing);
+    let mut playback = Playback::read(&session);
+    let (position, duration) = read_timeline(&session, playback);
+    playback.seek &= duration > 0.0 && SeekBounds::read(&session).is_some();
     let key = track_key(session_id, &title, &artist, &album);
     let new_track = state.key != Some(key);
 
@@ -381,7 +358,7 @@ fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, wak
         artist: artist.clone(),
         album: album.clone(),
         source,
-        playing,
+        playback,
         position,
         duration,
         sampled: Instant::now(),
@@ -414,14 +391,14 @@ fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, wak
 
 /// (position, duration) in seconds. While playing, the position is advanced by
 /// the time since the app last reported it.
-fn read_timeline(session: &Session, playing: bool) -> (f32, f32) {
+fn read_timeline(session: &Session, playback: Playback) -> (f32, f32) {
     let Ok(tl) = session.GetTimelineProperties() else { return (0.0, 0.0) };
     let secs = |r: windows::core::Result<TimeSpan>| r.map(|t| t.Duration as f64 / 1e7).unwrap_or(0.0);
     let start = secs(tl.StartTime());
     let end = secs(tl.EndTime());
     let mut pos = secs(tl.Position()) - start;
     let dur = (end - start).max(0.0);
-    if playing {
+    if playback.playing {
         if let Ok(updated) = tl.LastUpdatedTime() {
             let updated = updated.UniversalTime as f64 / 1e7;
             if updated > 0.0 {
@@ -430,7 +407,7 @@ fn read_timeline(session: &Session, playing: bool) -> (f32, f32) {
                     + 11_644_473_600.0;
                 let age = now - updated;
                 if (0.0..=600.0).contains(&age) {
-                    pos += age;
+                    pos += age * f64::from(playback.rate);
                 }
             }
         }
@@ -712,6 +689,10 @@ enum Hit {
     Prev,
     Play,
     Next,
+    Stop,
+    Shuffle,
+    Repeat,
+    Seek,
     LyricsToggle,
 }
 
@@ -721,13 +702,16 @@ struct Layout {
     title: Rect,
     artist: Rect,
     bar: Rect,
+    bar_hit: Rect,
     times: Rect,
     /// Lyrics replace title/artist/progress in this rect.
     lyrics: Rect,
-    row: Rect,
     prev: Rect,
     play: Rect,
     next: Rect,
+    stop: Rect,
+    shuffle: Rect,
+    repeat: Rect,
     pill: Rect,
 }
 
@@ -735,20 +719,22 @@ fn layout(area: Rect) -> Layout {
     let art = Rect::new(area.x, area.y + 21.0, 64.0, 64.0);
     let body = Rect::new(area.x + 76.0, area.y, (area.w - 76.0).max(0.0), area.h);
     let row = Rect::new(body.x, area.y + 60.0, body.w, 24.0);
-    let cx = body.x + (body.w - 52.0).max(0.0) / 2.0;
-    let button = |center: f32| Rect::new(center - 13.0, row.y, 26.0, 24.0);
+    let button = |index: f32| Rect::new(body.x + index * 28.0, row.y, 26.0, 24.0);
     Layout {
         source: Rect::new(area.x, area.y, 64.0, 17.0),
         art,
         title: Rect::new(body.x, area.y + 2.0, body.w, 18.0),
         artist: Rect::new(body.x, area.y + 20.0, body.w, 16.0),
         bar: Rect::new(body.x, area.y + 42.0, body.w, 3.0),
+        bar_hit: Rect::new(body.x, area.y + 36.0, body.w, 16.0),
         times: Rect::new(body.x, area.y + 46.0, body.w, 12.0),
         lyrics: Rect::new(body.x, area.y, body.w, 58.0),
-        row,
-        prev: button(cx - 34.0),
-        play: button(cx),
-        next: button(cx + 34.0),
+        prev: button(0.0),
+        play: button(1.0),
+        next: button(2.0),
+        stop: button(3.0),
+        shuffle: button(4.0),
+        repeat: button(5.0),
         pill: Rect::new(body.right() - 44.0, row.y + 3.0, 44.0, 18.0),
     }
 }
@@ -795,6 +781,8 @@ pub struct MediaPage {
     show_lyrics: bool,
     plain_scroll: usize,
     hover: Option<Hit>,
+    scrub: Option<f32>,
+    control_error: Option<Instant>,
     /// Set when playback stops; the activity lingers for `PAUSE_HOLD`.
     paused_since: Option<Instant>,
     epoch: Instant,
@@ -843,6 +831,8 @@ impl MediaPage {
             show_lyrics: false,
             plain_scroll: 0,
             hover: None,
+            scrub: None,
+            control_error: None,
             paused_since: None,
             epoch: Instant::now(),
         }
@@ -851,8 +841,12 @@ impl MediaPage {
     fn apply_session(&mut self, new: Option<Snapshot>) -> bool {
         let old = self.snap.take();
         let mut changed = old.is_some() != new.is_some();
-        let old_playing = old.as_ref().is_some_and(|s| s.playing);
-        let new_playing = new.as_ref().is_some_and(|s| s.playing);
+        let old_playing = old.as_ref().is_some_and(|s| s.playback.playing);
+        let new_playing = new.as_ref().is_some_and(|s| s.playback.playing);
+        if old.as_ref().map(|s| s.key) != new.as_ref().map(|s| s.key) {
+            self.scrub = None;
+            self.control_error = None;
+        }
 
         if let Some(n) = &new {
             match &old {
@@ -861,7 +855,7 @@ impl MediaPage {
                         || o.title != n.title
                         || o.artist != n.artist
                         || o.album != n.album
-                        || o.playing != n.playing
+                        || o.playback != n.playback
                         || (o.duration - n.duration).abs() > 0.5
                         || (o.position_now() - n.position).abs() > 1.0;
                     if o.key != n.key {
@@ -891,6 +885,9 @@ impl MediaPage {
             self.paused_since = None;
         }
         self.shared.playing.store(new_playing, Ordering::Relaxed);
+        if !new.as_ref().is_some_and(|s| s.playback.seek) {
+            self.scrub = None;
+        }
         self.snap = new;
         changed
     }
@@ -905,22 +902,14 @@ impl MediaPage {
             return self.source_rows(area).find(|(_, row)| row.contains(p)).map(|(id, _)| Hit::Source(id));
         }
         if !self.sources.is_empty() && l.source.contains(p) {
-            Some(Hit::SourcePicker)
-        } else if self.snap.is_none() {
-            None
-        } else if l.pill.contains(p) {
-            Some(Hit::LyricsToggle)
-        } else if l.play.contains(p) {
-            Some(Hit::Play)
-        } else if l.prev.contains(p) {
-            Some(Hit::Prev)
-        } else if l.next.contains(p) {
-            Some(Hit::Next)
-        } else if l.art.contains(p) {
-            Some(Hit::Art)
-        } else {
-            None
+            return Some(Hit::SourcePicker);
         }
+        self.snap.as_ref()?;
+        [
+            (Hit::LyricsToggle, l.pill), (Hit::Play, l.play), (Hit::Prev, l.prev),
+            (Hit::Next, l.next), (Hit::Stop, l.stop), (Hit::Shuffle, l.shuffle),
+            (Hit::Repeat, l.repeat), (Hit::Seek, l.bar_hit), (Hit::Art, l.art),
+        ].into_iter().find(|(hit, rect)| rect.contains(p) && self.enabled(*hit)).map(|(hit, _)| hit)
     }
 
     fn card_hit(&self, p: Point, area: Rect) -> Option<Hit> {
@@ -928,15 +917,27 @@ impl MediaPage {
             return None;
         }
         let l = card_layout(area);
-        if l.play.contains(p) {
-            Some(Hit::Play)
-        } else if l.prev.contains(p) {
-            Some(Hit::Prev)
-        } else if l.next.contains(p) {
-            Some(Hit::Next)
-        } else {
-            None
+        [(Hit::Play, l.play), (Hit::Prev, l.prev), (Hit::Next, l.next)].into_iter()
+            .find(|(hit, rect)| rect.contains(p) && self.enabled(*hit)).map(|(hit, _)| hit)
+    }
+
+    fn enabled(&self, hit: Hit) -> bool {
+        let Some(s) = &self.snap else { return false };
+        match hit {
+            Hit::Play => s.playback.can_toggle(),
+            Hit::Prev => s.playback.previous,
+            Hit::Next => s.playback.next,
+            Hit::Stop => s.playback.stop,
+            Hit::Shuffle => s.playback.shuffle.is_some(),
+            Hit::Repeat => s.playback.repeat.is_some(),
+            Hit::Seek => s.playback.seek && !self.show_lyrics,
+            _ => true,
         }
+    }
+
+    fn seek_fraction(p: Point, area: Rect) -> f32 {
+        let bar = layout(area).bar;
+        ((p.x - bar.x) / bar.w.max(1.0)).clamp(0.0, 1.0)
     }
 
     fn control(&self, transport: Transport) -> bool {
@@ -1038,10 +1039,17 @@ impl MediaPage {
     }
 
     fn draw_button(&self, ctx: &mut DrawCtx, r: Rect, hit: Hit, glyph: &str, size: f32) {
-        if self.hover == Some(hit) {
+        let enabled = self.enabled(hit);
+        if enabled && self.hover == Some(hit) {
             ctx.fill_rect(r, 12.0, theme::CARD_HOVER);
         }
-        ctx.text(glyph, r, TextStyle::icon(size, theme::TEXT));
+        let active = self.snap.as_ref().is_some_and(|s| match hit {
+            Hit::Shuffle => s.playback.shuffle == Some(true),
+            Hit::Repeat => s.playback.repeat.is_some_and(|mode| mode != windows::Media::MediaPlaybackAutoRepeatMode::None),
+            _ => false,
+        });
+        let color = if !enabled { theme::TEXT_FAINT } else if active { theme::BLUE } else { theme::TEXT };
+        ctx.text(glyph, r, TextStyle::icon(size, color));
     }
 }
 
@@ -1101,13 +1109,23 @@ impl Page for MediaPage {
                         redraw = true;
                     }
                 }
+                Msg::ControlRejected(session) => {
+                    if self.snap.as_ref().is_some_and(|s| s.session == session) {
+                        self.control_error = Some(Instant::now());
+                        redraw = true;
+                    }
+                }
             }
         }
         redraw || self.shared.wants_fast_redraw()
     }
 
     fn tick(&mut self) -> bool {
-        self.snap.as_ref().is_some_and(|s| s.playing)
+        if self.control_error.is_some_and(|when| when.elapsed() >= Duration::from_secs(3)) {
+            self.control_error = None;
+            return true;
+        }
+        self.snap.as_ref().is_some_and(|s| s.playback.playing)
     }
 
     fn draw(&mut self, ctx: &mut DrawCtx, area: Rect) {
@@ -1135,7 +1153,7 @@ impl Page for MediaPage {
                 return;
             }
         };
-        let pos = s.position_now();
+        let pos = self.scrub.map_or_else(|| s.position_now(), |fraction| s.duration * fraction);
 
         // Art; hover hint for the lyrics toggle.
         self.draw_art(ctx, l.art, 12.0, theme::BG);
@@ -1145,7 +1163,7 @@ impl Page for MediaPage {
 
         if self.show_lyrics {
             self.draw_lyrics(ctx, l.lyrics, pos);
-            ctx.text("LRCLIB", Rect::new(l.row.x, l.row.y, 56.0, l.row.h), TextStyle::new(9.0, Weight::Medium, theme::TEXT_FAINT));
+            ctx.text("LRCLIB", Rect::new(l.pill.x - 39.0, l.pill.y, 34.0, l.pill.h), TextStyle::new(9.0, Weight::Medium, theme::TEXT_FAINT).align(Align::Center));
         } else {
             ctx.text(
                 if s.title.is_empty() { "Unknown title" } else { &s.title },
@@ -1160,7 +1178,8 @@ impl Page for MediaPage {
                     artist = format!("{artist} · {}", s.album);
                 }
             }
-            ctx.text(&artist, l.artist, TextStyle::new(12.0, Weight::Regular, theme::TEXT_DIM));
+            let subtitle = if self.control_error.is_some() { "Playback command unavailable" } else { &artist };
+            ctx.text(subtitle, l.artist, TextStyle::new(12.0, Weight::Regular, theme::TEXT_DIM));
 
             ctx.fill_rect(l.bar, 1.5, theme::CARD_HOVER);
             if s.duration > 0.0 {
@@ -1170,7 +1189,11 @@ impl Page for MediaPage {
                 }
                 let time_style = TextStyle::new(10.0, Weight::Medium, theme::TEXT_FAINT);
                 ctx.text(&fmt_time(pos), l.times, time_style);
-                ctx.text(&format!("-{}", fmt_time(s.duration - pos)), l.times, time_style.align(Align::Right));
+                ctx.text(&fmt_time(s.duration), l.times, time_style.align(Align::Right));
+                if s.playback.seek {
+                    let knob = Point { x: l.bar.x + l.bar.w * frac, y: l.bar.center().y };
+                    ctx.fill_circle(knob, 3.5, if self.hover == Some(Hit::Seek) || self.scrub.is_some() { theme::BLUE } else { theme::TEXT });
+                }
             } else {
                 ctx.text(&fmt_time(pos), l.times, TextStyle::new(10.0, Weight::Medium, theme::TEXT_FAINT));
             }
@@ -1178,8 +1201,12 @@ impl Page for MediaPage {
 
         // Transport controls and the lyrics pill.
         self.draw_button(ctx, l.prev, Hit::Prev, GLYPH_PREV, 12.0);
-        self.draw_button(ctx, l.play, Hit::Play, if s.playing { GLYPH_PAUSE } else { GLYPH_PLAY }, 16.0);
+        self.draw_button(ctx, l.play, Hit::Play, if s.playback.playing { GLYPH_PAUSE } else { GLYPH_PLAY }, 16.0);
         self.draw_button(ctx, l.next, Hit::Next, GLYPH_NEXT, 12.0);
+        self.draw_button(ctx, l.stop, Hit::Stop, GLYPH_STOP, 12.0);
+        self.draw_button(ctx, l.shuffle, Hit::Shuffle, GLYPH_SHUFFLE, 12.0);
+        let repeat = if s.playback.repeat == Some(windows::Media::MediaPlaybackAutoRepeatMode::Track) { GLYPH_REPEAT_ONE } else { GLYPH_REPEAT };
+        self.draw_button(ctx, l.repeat, Hit::Repeat, repeat, 12.0);
 
         let pill_bg = if self.show_lyrics {
             theme::TEXT
@@ -1196,12 +1223,16 @@ impl Page for MediaPage {
     fn on_mouse(&mut self, ev: Mouse, area: Rect, _host: &mut Host) -> bool {
         match ev {
             Mouse::Move(p) => {
+                if self.scrub.is_some() {
+                    self.scrub = Some(Self::seek_fraction(p, area));
+                    return true;
+                }
                 let hit = self.hit(p, area);
                 let changed = hit != self.hover;
                 self.hover = hit;
                 changed
             }
-            Mouse::Leave => self.hover.take().is_some(),
+            Mouse::Leave => self.hover.take().is_some() | self.scrub.take().is_some(),
             Mouse::Down(p) => match self.hit(p, area) {
                 Some(Hit::SourcePicker) => {
                     self.source_picker = true;
@@ -1223,6 +1254,13 @@ impl Page for MediaPage {
                 Some(Hit::Play) => self.control(Transport::Toggle),
                 Some(Hit::Prev) => self.control(Transport::Prev),
                 Some(Hit::Next) => self.control(Transport::Next),
+                Some(Hit::Stop) => self.control(Transport::Stop),
+                Some(Hit::Shuffle) => self.control(Transport::Shuffle),
+                Some(Hit::Repeat) => self.control(Transport::Repeat),
+                Some(Hit::Seek) => {
+                    self.scrub = Some(Self::seek_fraction(p, area));
+                    true
+                }
                 None => std::mem::take(&mut self.source_picker),
             },
             Mouse::Wheel(p, delta) => {
@@ -1245,7 +1283,14 @@ impl Page for MediaPage {
                 }
                 false
             }
-            Mouse::Up(_) | Mouse::DoubleClick(_) => false,
+            Mouse::Up(p) => {
+                if self.scrub.take().is_some() {
+                    self.control(Transport::Seek(Self::seek_fraction(p, area)));
+                    return true;
+                }
+                false
+            }
+            Mouse::DoubleClick(_) => false,
         }
     }
 
@@ -1254,7 +1299,7 @@ impl Page for MediaPage {
         if s.title.is_empty() && s.artist.is_empty() {
             return None;
         }
-        let active = s.playing || self.paused_since.is_some_and(|t| t.elapsed() < PAUSE_HOLD);
+        let active = s.playback.playing || self.paused_since.is_some_and(|t| t.elapsed() < PAUSE_HOLD);
         active.then_some(Activity { priority: 30, width: ACTIVITY_W })
     }
 
@@ -1282,7 +1327,7 @@ impl Page for MediaPage {
         const SPEED: [f32; BARS] = [5.3, 6.7, 4.4, 7.5];
         const PHASE: [f32; BARS] = [0.0, 1.7, 3.1, 4.6];
         for i in 0..BARS {
-            let h = if s.playing {
+            let h = if s.playback.playing {
                 let a = t * SPEED[i] + PHASE[i];
                 let v = 0.5 + 0.5 * (0.65 * a.sin() + 0.35 * (a * 1.9 + PHASE[i] * 2.0).sin());
                 MIN_H + (MAX_H - MIN_H) * v
@@ -1305,7 +1350,7 @@ impl Page for MediaPage {
     }
 
     fn activity_animating(&self) -> bool {
-        self.snap.as_ref().is_some_and(|s| s.playing)
+        self.snap.as_ref().is_some_and(|s| s.playback.playing)
     }
 
     fn card_accent(&self) -> Option<Color> {
@@ -1346,7 +1391,7 @@ impl Page for MediaPage {
         ctx.text(&artist, l.artist, TextStyle::new(11.5, Weight::Regular, theme::TEXT_DIM));
 
         self.draw_button(ctx, l.prev, Hit::Prev, GLYPH_PREV, 11.0);
-        self.draw_button(ctx, l.play, Hit::Play, if s.playing { GLYPH_PAUSE } else { GLYPH_PLAY }, 14.0);
+        self.draw_button(ctx, l.play, Hit::Play, if s.playback.playing { GLYPH_PAUSE } else { GLYPH_PLAY }, 14.0);
         self.draw_button(ctx, l.next, Hit::Next, GLYPH_NEXT, 11.0);
 
         if s.duration > 0.0 {
@@ -1413,6 +1458,8 @@ mod tests {
         let (cmd_tx, _) = mpsc::channel();
         let now = Instant::now();
         let tint = Color::rgba(0.5, 0.2, 0.2, 1.0);
+        let mut playback = Playback::default();
+        playback.playing = true;
         let mut page = MediaPage {
             rx,
             cmd_tx,
@@ -1429,7 +1476,7 @@ mod tests {
                 artist: String::new(),
                 album: String::new(),
                 source: String::new(),
-                playing: true,
+                playback,
                 position: 0.0,
                 duration: 60.0,
                 sampled: now,
@@ -1443,11 +1490,13 @@ mod tests {
             show_lyrics: false,
             plain_scroll: 0,
             hover: None,
+            scrub: None,
+            control_error: None,
             paused_since: None,
             epoch: now,
         };
         assert_eq!(page.tint(), Some(tint));
-        page.snap.as_mut().unwrap().playing = false;
+        page.snap.as_mut().unwrap().playback.playing = false;
         page.paused_since = Some(now);
         assert_eq!(page.tint(), Some(tint));
         page.paused_since = Some(now - PAUSE_HOLD);
@@ -1455,7 +1504,7 @@ mod tests {
         assert_eq!(page.tint(), None);
         page.paused_since = None;
         assert_eq!(page.tint(), None);
-        page.snap.as_mut().unwrap().playing = true;
+        page.snap.as_mut().unwrap().playback.playing = true;
         assert_eq!(page.tint(), Some(tint));
         page.snap.as_mut().unwrap().title.clear();
         assert_eq!(page.tint(), None);
