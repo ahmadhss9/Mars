@@ -13,15 +13,68 @@ const DESKTOP_CLOCK: Flag = Flag { label: "Desktop clock", key: "desktopclock", 
 const HIDE_FROM_CAPTURE: Flag = Flag { label: "Hide from screen sharing", key: "nocapture", default_on: true };
 const CHECK_FOR_UPDATES: Flag = Flag { label: "Check for updates", key: "updates", default_on: true };
 const EXPAND_ON_HOVER: Flag = Flag { label: "Expand on hover", key: "expand_on_hover", default_on: false };
+const ALWAYS_ON_TOP: Flag = Flag { label: "Always on top", key: "always_on_top", default_on: true };
+const HIDE_IN_FULLSCREEN: Flag = Flag { label: "Hide in fullscreen", key: "hide_in_fullscreen", default_on: true };
 
-pub const FLAGS: &[Flag] = &[EXPAND_ON_HOVER, MASCOT, MINIMAL, DESKTOP_CLOCK, HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES];
+pub const FLAGS: &[Flag] = &[
+    EXPAND_ON_HOVER, ALWAYS_ON_TOP, HIDE_IN_FULLSCREEN, MASCOT, MINIMAL, DESKTOP_CLOCK,
+    HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES,
+];
 
-pub const CHOICES: &[Choice] = &[Choice {
-    label: "Background",
-    key: BACKGROUND_KEY,
-    options: &[Background::Solid.choice(), Background::Translucent.choice(), Background::Glass.choice()],
-    default: Background::DEFAULT.key(),
-}];
+pub const CHOICES: &[Choice] = &[
+    Choice {
+        label: "Background",
+        key: BACKGROUND_KEY,
+        options: &[Background::Solid.choice(), Background::Translucent.choice(), Background::Glass.choice()],
+        default: Background::DEFAULT.key(),
+    },
+    Choice {
+        label: "Island position",
+        key: "island_position",
+        options: &[("left", "Top left"), ("center", "Top center"), ("right", "Top right")],
+        default: "center",
+    },
+    Choice {
+        label: "Top margin",
+        key: "island_margin",
+        options: &[("0", "None"), ("8", "8"), ("16", "16"), ("24", "24"), ("40", "40")],
+        default: "8",
+    },
+    Choice {
+        label: "Island width",
+        key: "island_width",
+        options: &[("auto", "Auto"), ("124", "124"), ("150", "150"), ("190", "190"), ("240", "240")],
+        default: "auto",
+    },
+    Choice {
+        label: "Island height",
+        key: "island_height",
+        options: &[("auto", "Auto"), ("24", "24"), ("30", "30"), ("36", "36"), ("44", "44")],
+        default: "auto",
+    },
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Position {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IslandGeometry {
+    pub position: Position,
+    pub top_margin: u16,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+}
+
+impl Default for IslandGeometry {
+    fn default() -> Self {
+        Self { position: Position::Center, top_margin: 8, width: None, height: None }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Background {
@@ -66,6 +119,9 @@ pub struct Settings {
     pub hide_from_capture: bool,
     pub check_for_updates: bool,
     pub expand_on_hover: bool,
+    pub always_on_top: bool,
+    pub hide_in_fullscreen: bool,
+    pub geometry: IslandGeometry,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
     pub overview_cards: Option<Vec<String>>,
@@ -88,6 +144,9 @@ impl Settings {
                 value.split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect()
             })
         };
+        let number = |key: &str, min, max| {
+            values.get(key).and_then(|value| value.parse::<u16>().ok()).map(|n| n.clamp(min, max))
+        };
 
         Self {
             mascot: flag(MASCOT),
@@ -96,6 +155,18 @@ impl Settings {
             hide_from_capture: flag(HIDE_FROM_CAPTURE),
             check_for_updates: flag(CHECK_FOR_UPDATES),
             expand_on_hover: flag(EXPAND_ON_HOVER),
+            always_on_top: flag(ALWAYS_ON_TOP),
+            hide_in_fullscreen: flag(HIDE_IN_FULLSCREEN),
+            geometry: IslandGeometry {
+                position: match values.get("island_position").map(String::as_str) {
+                    Some("left") => Position::Left,
+                    Some("right") => Position::Right,
+                    _ => Position::Center,
+                },
+                top_margin: number("island_margin", 0, 100).unwrap_or(IslandGeometry::default().top_margin),
+                width: number("island_width", 104, 360),
+                height: number("island_height", 24, 52),
+            },
             background: values.get(BACKGROUND_KEY).and_then(|value| Background::ALL.into_iter().find(|bg| bg.key() == value)),
             disabled: list(pages::DISABLED_KEY).unwrap_or_default(),
             overview_cards: list(CARDS_KEY),
@@ -143,5 +214,20 @@ mod tests {
         assert!(settings.disabled.is_empty());
         assert_eq!(settings.background.unwrap_or(Background::DEFAULT), Background::Translucent);
         assert!(settings.overview_cards.is_none());
+        assert_eq!(settings.geometry, IslandGeometry::default());
+        assert!(settings.always_on_top && settings.hide_in_fullscreen);
+    }
+
+    #[test]
+    fn clamps_custom_island_dimensions() {
+        let values = BTreeMap::from([
+            ("island_position".into(), "right".into()),
+            ("island_width".into(), "888".into()),
+            ("island_height".into(), "1".into()),
+            ("island_margin".into(), "24".into()),
+        ]);
+        assert_eq!(Settings::from_map(&values).geometry, IslandGeometry {
+            position: Position::Right, top_margin: 24, width: Some(360), height: Some(24),
+        });
     }
 }

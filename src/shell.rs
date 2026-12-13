@@ -26,7 +26,7 @@ use crate::identity;
 use crate::island_input::{self, WM_ISLAND_DISMISS};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
-use crate::settings::{self, Background, Settings};
+use crate::settings::{self, Background, IslandGeometry, Position, Settings};
 use crate::update;
 use ada_core::anim::Spring;
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
@@ -109,6 +109,7 @@ fn read_battery() -> Battery {
 struct Monitor {
     handle: HMONITOR,
     rect: RECT,
+    work: RECT,
     device: String,
     primary: bool,
 }
@@ -123,6 +124,7 @@ fn monitors() -> Vec<Monitor> {
             monitors.push(Monitor {
                 handle,
                 rect: info.monitorInfo.rcMonitor,
+                work: info.monitorInfo.rcWork,
                 device: String::from_utf16_lossy(&info.szDevice[..end]),
                 primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             });
@@ -142,6 +144,31 @@ fn selected_monitor<'a>(monitors: &'a [Monitor], device: Option<&str>) -> Option
     monitors.iter()
         .find(|m| Some(m.device.as_str()) == device)
         .or_else(|| monitors.iter().find(|m| m.primary))
+}
+
+fn fullscreen_on_island_monitor(island: HWND) -> bool {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() || foreground == island || foreground == GetShellWindow()
+            || foreground == GetDesktopWindow() || IsIconic(foreground).as_bool()
+        {
+            return false;
+        }
+        let style = GetWindowLongPtrW(foreground, GWL_STYLE) as u32;
+        if IsZoomed(foreground).as_bool() && style & WS_CAPTION.0 != 0 {
+            return false;
+        }
+
+        let mut bounds = RECT::default();
+        let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let display = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
+        GetWindowRect(foreground, &mut bounds).is_ok()
+            && GetMonitorInfoW(display, &mut monitor).as_bool()
+            && bounds.left <= monitor.rcMonitor.left
+            && bounds.top <= monitor.rcMonitor.top
+            && bounds.right >= monitor.rcMonitor.right
+            && bounds.bottom >= monitor.rcMonitor.bottom
+    }
 }
 
 /// A separate composition target lets the old graphics survive a failed DPI change.
@@ -177,6 +204,9 @@ struct App {
     gfx: Gfx,
     scale: f32,
     monitor: Option<String>,
+    geometry: IslandGeometry,
+    always_on_top: bool,
+    hide_in_fullscreen: bool,
     /// 0 = collapsed, 1 = expanded panel (drives the expanded content fade).
     expand: Spring,
     /// Notch size in DIPs; targets come from `update_targets`.
@@ -266,7 +296,16 @@ impl App {
     /// Panel rectangle in window DIPs for the current expansion.
     fn panel(&self) -> Rect {
         let (w, h) = (self.width.value.max(1.0), self.height.value.max(1.0));
-        Rect::new((theme::WINDOW_W - w) / 2.0, 0.0, w, h)
+        Rect::new(self.panel_left(w), 0.0, w, h)
+    }
+
+    fn panel_left(&self, width: f32) -> f32 {
+        const EDGE_INSET: f32 = 28.0;
+        match self.geometry.position {
+            Position::Left => EDGE_INSET,
+            Position::Center => (theme::WINDOW_W - width) / 2.0,
+            Position::Right => theme::WINDOW_W - width - EDGE_INSET,
+        }
     }
 
     /// Height-based expansion (0 collapsed .. 1 expanded) used for the corner radii.
@@ -281,13 +320,15 @@ impl App {
         } else if self.peek.is_some() {
             (theme::PEEK_W, theme::PEEK_H)
         } else {
-            let (bw, bh) = if self.minimal {
+            let (default_width, default_height) = if self.minimal {
                 (theme::MINIMAL_W, theme::MINIMAL_H)
             } else {
                 (theme::COLLAPSED_W, theme::COLLAPSED_H)
             };
+            let bw = self.geometry.width.map_or(default_width, f32::from);
+            let bh = self.geometry.height.map_or(default_height, f32::from);
             match self.activity.and_then(|i| self.pages.get(i)).and_then(|p| p.activity()) {
-                Some(a) => (a.width.max(bw), theme::COLLAPSED_H),
+                Some(a) => (a.width.max(bw), bh.max(theme::COLLAPSED_H)),
                 None => (bw, bh),
             }
         };
@@ -390,6 +431,13 @@ impl App {
         self.minimal = settings.minimal;
         self.updates_enabled = settings.check_for_updates;
         self.expand_on_hover = settings.expand_on_hover;
+        let placement_changed = self.geometry.position != settings.geometry.position
+            || self.geometry.top_margin != settings.geometry.top_margin
+            || self.monitor != settings.monitor;
+        self.geometry = settings.geometry;
+        self.monitor = settings.monitor;
+        self.always_on_top = settings.always_on_top;
+        self.hide_in_fullscreen = settings.hide_in_fullscreen;
         self.background_chosen = settings.background.is_some();
         self.background = settings.background.unwrap_or(Background::DEFAULT);
         self.background_preview = None;
@@ -434,14 +482,11 @@ impl App {
         }
         self.refresh_activity();
         self.update_targets();
-        let monitor_changed = self.monitor != settings.monitor;
-        if monitor_changed {
-            self.monitor = settings.monitor;
-        }
         if first_load {
             return;
         }
-        if monitor_changed {
+        self.guard_z_order();
+        if placement_changed {
             self.place_window();
         } else if !self.animating {
             self.redraw();
@@ -474,17 +519,28 @@ impl App {
             let mut dpi_y = 0;
             unsafe {
                 let dpi = GetDpiForMonitor(monitor.handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-                let scale = if dpi.is_ok() && dpi_x != 0 { dpi_x as f32 / 96.0 } else { self.scale };
+                let requested = if dpi.is_ok() && dpi_x != 0 { dpi_x as f32 / 96.0 } else { self.scale };
+                let work = monitor.work;
+                let width = (work.right - work.left).max(1) as f32;
+                let height = (work.bottom - work.top).max(1) as f32;
+                let scale = requested.min(width / theme::WINDOW_W).min(height / theme::WINDOW_H);
                 let replacement = if scale != self.scale {
                     let (px_w, px_h) = window_size(scale);
                     create_gfx(self.hwnd, px_w, px_h, scale).ok()
                 } else {
                     None
                 };
-                let (px_w, px_h) = window_size(if replacement.is_some() { scale } else { self.scale });
-                let rect = monitor.rect;
-                let x = rect.left + (rect.right - rect.left - px_w) / 2 + dev_offset_x();
-                let moved = SetWindowPos(self.hwnd, None, x, rect.top, px_w, px_h, SWP_NOACTIVATE | SWP_NOZORDER);
+                let applied_scale = if replacement.is_some() { scale } else { self.scale };
+                let (px_w, px_h) = window_size(applied_scale);
+                let available_x = (work.right - work.left - px_w).max(0);
+                let x = work.left + match self.geometry.position {
+                    Position::Left => 0,
+                    Position::Center => available_x / 2,
+                    Position::Right => available_x,
+                } + dev_offset_x();
+                let y = work.top + (f32::from(self.geometry.top_margin) * applied_scale).round()
+                    .min((work.bottom - work.top - px_h).max(0) as f32) as i32;
+                let moved = SetWindowPos(self.hwnd, None, x, y, px_w, px_h, SWP_NOACTIVATE | SWP_NOZORDER);
                 if let Some((hwnd, gfx)) = replacement {
                     if moved.is_ok() {
                         let old_hwnd = std::mem::replace(&mut self.gfx_hwnd, hwnd);
@@ -506,7 +562,7 @@ impl App {
     /// The fully expanded panel, used to lay out expanded content.
     fn expanded_panel(&self) -> Rect {
         let w = self.expanded_w();
-        Rect::new((theme::WINDOW_W - w) / 2.0, 0.0, w, theme::EXPANDED_H)
+        Rect::new(self.panel_left(w), 0.0, w, theme::EXPANDED_H)
     }
 
     fn body(&self) -> Rect {
@@ -800,27 +856,25 @@ impl App {
         }
     }
 
-    /// Windows can drop a topmost window below normal windows (e.g. after an app
-    /// leaves fullscreen or the shell restarts). Re-assert our place every tick,
-    /// and step aside while a fullscreen app is in front.
     fn guard_z_order(&mut self) {
-        let fullscreen = unsafe {
-            matches!(
-                SHQueryUserNotificationState(),
-                Ok(QUNS_BUSY) | Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_PRESENTATION_MODE)
-            )
-        };
+        let fullscreen = self.hide_in_fullscreen && fullscreen_on_island_monitor(self.hwnd);
         if fullscreen != self.hidden_for_fullscreen {
             self.hidden_for_fullscreen = fullscreen;
             unsafe {
                 let _ = ShowWindow(self.hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
+            if fullscreen {
+                self.dismiss(false);
+            } else {
+                self.redraw();
+            }
         }
-        if !fullscreen {
-            unsafe {
+        unsafe {
+            let is_topmost = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            if is_topmost != self.always_on_top {
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_TOPMOST,
+                    if self.always_on_top { HWND_TOPMOST } else { HWND_NOTOPMOST },
                     0,
                     0,
                     0,
@@ -912,6 +966,9 @@ impl App {
     }
 
     fn redraw(&mut self) {
+        if self.hidden_for_fullscreen {
+            return;
+        }
         let panel = self.panel();
         let t = self.expand.value;
         let ht = self.height_t();
@@ -1788,7 +1845,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         // Win32 re-enters the window procedure from calls like SetWindowRgn and
         // TrackPopupMenu; nested messages fall through to DefWindowProcW.
         let Ok(mut slot) = cell.try_borrow_mut() else {
-            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) {
                 PLACEMENT_PENDING.set(true);
             }
             return None;
@@ -1820,7 +1877,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_ISLAND_DISMISS => app.dismiss(wparam.0 != 0),
             WM_KILLFOCUS => app.end_keyboard(),
             WM_DROPFILES => app.on_drop(dropped_paths(HDROP(wparam.0 as _))),
-            WM_DISPLAYCHANGE | WM_DPICHANGED => app.place_window(),
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => app.place_window(),
             WM_TIMER if wparam.0 == TIMER_ANIM => app.step_animation(),
             WM_TIMER if wparam.0 == TIMER_TICK => app.on_tick(),
             WM_TIMER if wparam.0 == TIMER_COLLAPSE => app.on_collapse_timer(),
@@ -1905,6 +1962,9 @@ pub fn run() -> Result<()> {
             gfx,
             scale,
             monitor: None,
+            geometry: IslandGeometry::default(),
+            always_on_top: true,
+            hide_in_fullscreen: true,
             expand: Spring::new(0.0, theme::SIZE_STIFFNESS, theme::SIZE_DAMPING),
             width: Spring::new(theme::COLLAPSED_W, theme::SIZE_STIFFNESS, theme::SIZE_DAMPING),
             height: Spring::new(theme::COLLAPSED_H, theme::SIZE_STIFFNESS, theme::SIZE_DAMPING),
@@ -1961,6 +2021,7 @@ pub fn run() -> Result<()> {
         // accepts links; WM_DROPFILES stays as a fallback if this fails.
         let _ = RegisterDragDrop(hwnd, &droptarget::create(Box::new(ShellDrop)));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        with_app(App::guard_z_order);
         SetTimer(hwnd, TIMER_TICK, 1000, None);
         SetTimer(hwnd, TIMER_MASCOT, 500, None);
         // Development aid: `MARS_TEST_PEEK=1` shows a sample peek at startup.
@@ -2002,6 +2063,7 @@ mod tests {
         let monitor = |device: &str, primary| Monitor {
             handle: HMONITOR::default(),
             rect: RECT::default(),
+            work: RECT::default(),
             device: device.to_string(),
             primary,
         };

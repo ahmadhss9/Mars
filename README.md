@@ -14,4 +14,6 @@ cargo test --locked
 
 Click the island to open it, then click outside or press Escape to close it. Turn on **Expand on hover** in Settings if you prefer hover. Right-click the MARS tray icon for monitor, appearance, startup and exit options. Settings are stored in `%APPDATA%\MARS`, and machine-local data uses `%LOCALAPPDATA%\MARS`.
 
+In Settings, choose top-left, top-center or top-right placement. You can adjust the top margin and collapsed size, disable always-on-top, or keep the island visible during fullscreen. Choose the display from **Notch monitor** in the tray menu.
+
 The [development roadmap](docs/mars-roadmap.md) tracks the MARS island, media and dashboard work. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for Ada and third-party attribution.
