@@ -1,7 +1,7 @@
 //! Now playing (Windows media transport controls) and synced lyrics (LRCLIB).
 //!
 //! A worker thread talks to the system media session: it subscribes to the
-//! session events (with a 1 s poll as a fallback), reads the track, timeline
+//! session events, reads the track, timeline
 //! and thumbnail, executes the transport commands sent by the UI and fetches
 //! lyrics on track change. Results reach the page through an mpsc channel.
 //! The collapsed notch shows a live activity (art, title, audio bars) while
@@ -16,7 +16,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -42,8 +41,9 @@ use transport::{Playback, SeekBounds, Transport};
 const ACTIVITY_W: f32 = 230.0;
 /// How long the activity stays after pausing.
 const PAUSE_HOLD: Duration = Duration::from_secs(10);
-/// Worker poll interval (fallback next to the session events).
-const POLL_EVERY: Duration = Duration::from_secs(1);
+/// Reconcile providers that occasionally omit events.
+const RECONCILE_EVERY: Duration = Duration::from_secs(15);
+const RETRY_EVERY: Duration = Duration::from_secs(1);
 /// While the page is on screen and playing, the ticker wakes the shell this often.
 const FAST_TICK: Duration = Duration::from_millis(200);
 const LYRIC_LINE_H: f32 = 19.0;
@@ -74,8 +74,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn touch(&self) {
-        self.last_draw_ms.store(self.epoch.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+    fn touch(&self) -> bool {
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        let last = self.last_draw_ms.swap(now, Ordering::Relaxed);
+        last == 0 || now.saturating_sub(last) >= 700
     }
 
     fn drawn_recently(&self) -> bool {
@@ -139,6 +141,10 @@ enum Msg {
 
 enum Cmd {
     Refresh,
+    RefreshSources,
+    Metadata,
+    Visible,
+    Stop,
     Select(Option<SessionId>),
     Control(SessionId, Transport),
 }
@@ -174,13 +180,17 @@ impl Subscription {
             let _ = self.session.RemoveTimelinePropertiesChanged(t);
         }
     }
+
+    fn is_complete(&self) -> bool {
+        self.tokens.iter().all(Option::is_some)
+    }
 }
 
 fn subscribe(session: &Session, tx: &Sender<Cmd>) -> [Option<EventRegistrationToken>; 3] {
     let t0 = tx.clone();
     let a = session
         .MediaPropertiesChanged(&TypedEventHandler::<Session, MediaPropertiesChangedEventArgs>::new(move |_, _| {
-            let _ = t0.send(Cmd::Refresh);
+            let _ = t0.send(Cmd::Metadata);
             Ok(())
         }))
         .ok();
@@ -206,6 +216,7 @@ struct WorkerState {
     selection: Option<SessionId>,
     sent_sources: (Vec<Source>, Option<SessionId>),
     sub: Option<Subscription>,
+    props: Option<MediaProps>,
     key: Option<u64>,
     art_loaded: bool,
     art_tries: u8,
@@ -226,7 +237,14 @@ impl WorkerState {
             self.sub = Some(Subscription { session: session.clone(), id, tokens });
         }
         self.key = None;
+        self.props = None;
         true
+    }
+
+    fn retry_quickly(&self, manager_events_ready: bool) -> bool {
+        !manager_events_ready || self.sub.as_ref().is_some_and(|sub| {
+            !sub.is_complete() || self.props.is_none() || (!self.art_loaded && self.art_tries < MAX_ART_TRIES)
+        })
     }
 }
 
@@ -237,23 +255,21 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         }
         match Manager::RequestAsync().and_then(|op| op.get()) {
             Ok(m) => break m,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(5));
-            }
+            Err(_) => if matches!(cmd_rx.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected)) { return; },
         }
     };
 
     let tx = cmd_tx.clone();
     let manager_token = manager
         .CurrentSessionChanged(&TypedEventHandler::<Manager, CurrentSessionChangedEventArgs>::new(move |_, _| {
-            let _ = tx.send(Cmd::Refresh);
+            let _ = tx.send(Cmd::RefreshSources);
             Ok(())
         }))
         .ok();
     let tx = cmd_tx.clone();
     let sessions_token = manager
         .SessionsChanged(&TypedEventHandler::<Manager, SessionsChangedEventArgs>::new(move |_, _| {
-            let _ = tx.send(Cmd::Refresh);
+            let _ = tx.send(Cmd::RefreshSources);
             Ok(())
         }))
         .ok();
@@ -263,19 +279,24 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         selection: None,
         sent_sources: Default::default(),
         sub: None,
+        props: None,
         key: None,
         art_loaded: false,
         art_tries: 0,
         cache: Arc::new(Mutex::new(HashMap::new())),
     };
 
-    let _ = cmd_tx.send(Cmd::Refresh);
+    let manager_events_ready = manager_token.is_some() && sessions_token.is_some();
+    let mut reconcile_at = Instant::now();
     loop {
         if shared.closed.load(Ordering::Relaxed) {
             break;
         }
+        let fast = shared.wants_fast_redraw();
+        let wait = reconcile_at.saturating_duration_since(Instant::now());
+        let timeout = if fast { wait.min(FAST_TICK) } else { wait };
         let mut cmds = Vec::new();
-        match cmd_rx.recv_timeout(POLL_EVERY) {
+        match cmd_rx.recv_timeout(timeout) {
             Ok(c) => cmds.push(c),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -283,22 +304,42 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         while let Ok(c) = cmd_rx.try_recv() {
             cmds.push(c);
         }
-        state.sessions.refresh(&manager);
-        if state.selection.is_some_and(|id| !state.sessions.contains(id)) {
-            state.selection = None;
+        if shared.closed.load(Ordering::Relaxed) || cmds.iter().any(|cmd| matches!(cmd, Cmd::Stop)) {
+            break;
         }
+        let reconcile = Instant::now() >= reconcile_at;
+        let sources_changed = reconcile || cmds.iter().any(|cmd| matches!(cmd, Cmd::RefreshSources | Cmd::Control(..)));
+        if sources_changed {
+            state.sessions.refresh(&manager);
+            if state.selection.is_some_and(|id| !state.sessions.contains(id)) {
+                state.selection = None;
+            }
+        }
+        let metadata = reconcile || cmds.iter().any(|cmd| matches!(cmd, Cmd::Metadata));
+        let mut update = sources_changed || metadata;
         for cmd in cmds {
             match cmd {
-                Cmd::Select(id) => state.selection = id.filter(|id| state.sessions.contains(*id)),
+                Cmd::Select(id) => {
+                    state.selection = id.filter(|id| state.sessions.contains(*id));
+                    update = true;
+                }
                 Cmd::Control(id, transport) => {
                     if let Some((active, session)) = state.sessions.active(state.selection) {
                         if active == id && !transport::run(session, transport) {
                             let _ = out.send(Msg::ControlRejected(id));
+                            waker.wake();
                         }
                     }
                 }
-                Cmd::Refresh => {}
+                Cmd::Refresh => update = true,
+                Cmd::RefreshSources | Cmd::Metadata | Cmd::Visible | Cmd::Stop => {}
             }
+        }
+        if !update {
+            if fast {
+                waker.wake();
+            }
+            continue;
         }
         let sources = (state.sessions.sources(), state.selection);
         if sources != state.sent_sources {
@@ -308,9 +349,13 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
             state.sent_sources = sources;
             waker.wake();
         }
-        if !refresh(&mut state, &cmd_tx, &out, &waker) {
+        if !refresh(&mut state, metadata, &cmd_tx, &out, &waker) {
             break;
         }
+        // Frequent timeline events should never push the safety reconciliation far into the future.
+        let interval = if state.retry_quickly(manager_events_ready) { RETRY_EVERY } else { RECONCILE_EVERY };
+        let deadline = Instant::now() + interval;
+        reconcile_at = if reconcile { deadline } else { reconcile_at.min(deadline) };
     }
 
     if let Some(sub) = state.sub.take() {
@@ -325,25 +370,30 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
 }
 
 /// Reads the current session and sends updates. Returns false when the page is gone.
-fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
+fn refresh(state: &mut WorkerState, metadata: bool, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
     let session = state.sessions.active(state.selection).map(|(id, session)| (id, session.clone()));
     let switched = state.sync_subscription(session.as_ref().map(|(id, session)| (*id, session)), cmd_tx);
 
     let Some((session_id, session)) = session else {
+        if !switched {
+            return true;
+        }
         state.key = None;
         let alive = out.send(Msg::Session(None)).is_ok();
         waker.wake();
         return alive;
     };
 
-    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok();
-    if props.is_none() && !switched && state.key.is_some() {
-        return true;
+    if switched || metadata {
+        if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
+            state.props = Some(props);
+        }
     }
+    let props = state.props.as_ref();
     let text = |r: windows::core::Result<windows::core::HSTRING>| r.map(|s| s.to_string_lossy()).unwrap_or_default();
-    let title = props.as_ref().map(|p| text(p.Title())).unwrap_or_default();
-    let artist = props.as_ref().map(|p| text(p.Artist())).unwrap_or_default();
-    let album = props.as_ref().map(|p| text(p.AlbumTitle())).unwrap_or_default();
+    let title = props.map(|p| text(p.Title())).unwrap_or_default();
+    let artist = props.map(|p| text(p.Artist())).unwrap_or_default();
+    let album = props.map(|p| text(p.AlbumTitle())).unwrap_or_default();
     let source = session.SourceAppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default();
     let mut playback = Playback::read(&session);
     let (position, duration) = read_timeline(&session, playback);
@@ -374,9 +424,9 @@ fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, wak
         start_lyrics(state, key, title, artist, album, duration, out, waker);
     }
 
-    if !state.art_loaded && state.art_tries < MAX_ART_TRIES {
+    if (new_track || metadata) && !state.art_loaded && state.art_tries < MAX_ART_TRIES {
         state.art_tries += 1;
-        if let Some(bytes) = props.as_ref().and_then(read_thumbnail) {
+        if let Some(bytes) = props.and_then(read_thumbnail) {
             state.art_loaded = true;
             let tint = art_tint(&bytes).ok().flatten().map(pill_shade);
             if out.send(Msg::Art { key, bytes, tint }).is_err() {
@@ -804,19 +854,6 @@ impl MediaPage {
             let cmd_tx = cmd_tx.clone();
             worker::spawn("media", move || run_worker(cmd_rx, cmd_tx, tx, shared, waker));
         }
-        {
-            let shared = shared.clone();
-            worker::spawn("media-ticker", move || loop {
-                thread::sleep(FAST_TICK);
-                if shared.closed.load(Ordering::Relaxed) {
-                    break;
-                }
-                if shared.wants_fast_redraw() {
-                    waker.wake();
-                }
-            });
-        }
-
         Self {
             rx,
             cmd_tx,
@@ -944,6 +981,12 @@ impl MediaPage {
         self.snap.as_ref().is_some_and(|s| self.cmd_tx.send(Cmd::Control(s.session, transport)).is_ok())
     }
 
+    fn mark_visible(&self) {
+        if self.shared.touch() && self.shared.playing.load(Ordering::Relaxed) {
+            let _ = self.cmd_tx.send(Cmd::Visible);
+        }
+    }
+
     const SOURCE_VISIBLE: usize = 4;
 
     fn source_rows(&self, area: Rect) -> impl Iterator<Item = (Option<SessionId>, Rect)> + '_ {
@@ -1056,6 +1099,7 @@ impl MediaPage {
 impl Drop for MediaPage {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(Cmd::Stop);
     }
 }
 
@@ -1129,7 +1173,7 @@ impl Page for MediaPage {
     }
 
     fn draw(&mut self, ctx: &mut DrawCtx, area: Rect) {
-        self.shared.touch();
+        self.mark_visible();
         if self.source_picker {
             self.draw_sources(ctx, area);
             return;
@@ -1358,7 +1402,7 @@ impl Page for MediaPage {
     }
 
     fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
-        self.shared.touch();
+        self.mark_visible();
         let s = match &self.snap {
             Some(s) if self.has_track() => s,
             _ => {
