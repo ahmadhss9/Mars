@@ -29,12 +29,16 @@ const SHOW_TRAY: Flag = Flag { label: "Show tray icon", key: "show_tray", defaul
 const PAUSE_WIDGETS: Flag = Flag { label: "Pause optional widgets", key: "pause_widgets", default_on: false };
 const ISLAND_CLOCK: Flag = Flag { label: "Island clock and date", key: "island_clock", default_on: true };
 const ISLAND_BATTERY: Flag = Flag { label: "Island battery status", key: "island_battery", default_on: true };
+const LOW_RESOURCE: Flag = Flag { label: "Low-resource mode", key: "low_resource", default_on: false };
+const MONITOR_USAGE: Flag = Flag { label: "Show live resource usage", key: "monitor_usage", default_on: true };
+const LOGGING: Flag = Flag { label: "Keep a local diagnostic log", key: "logging", default_on: false };
 
 pub const FLAGS: &[Flag] = &[
     EXPAND_ON_HOVER, ALWAYS_ON_TOP, HIDE_IN_FULLSCREEN, MASCOT, MINIMAL, DESKTOP_CLOCK,
     HIDE_FROM_CAPTURE, CHECK_FOR_UPDATES, GLASS_EFFECTS, ACCENT_GLOW, REDUCE_MOTION,
     ISLAND_ENABLED, SHOW_ON_LAUNCH, START_MINIMIZED, RUN_BACKGROUND, CLOSE_TO_TRAY, SHOW_TRAY,
     PAUSE_WIDGETS, ISLAND_CLOCK, ISLAND_BATTERY,
+    LOW_RESOURCE, MONITOR_USAGE, LOGGING,
 ];
 
 pub const CHOICES: &[Choice] = &[
@@ -183,6 +187,8 @@ pub struct Settings {
     pub island_clock: bool,
     pub island_battery: bool,
     pub widget_order: Vec<&'static str>,
+    pub low_resource: bool,
+    pub logging: bool,
     pub appearance: Appearance,
     pub background: Option<Background>,
     pub disabled: Vec<String>,
@@ -244,6 +250,8 @@ impl Settings {
             island_clock: flag(ISLAND_CLOCK),
             island_battery: flag(ISLAND_BATTERY),
             widget_order: ordered_widgets(values),
+            low_resource: flag(LOW_RESOURCE),
+            logging: flag(LOGGING),
             geometry: IslandGeometry {
                 position: match values.get("island_position").map(String::as_str) {
                     Some("left") => Position::Left,
@@ -310,6 +318,32 @@ pub fn set(key: &str, value: &str) -> io::Result<()> {
     store::update_kv(SETTINGS_FILE, |settings| {
         settings.insert(key.into(), value.into());
     })
+}
+
+pub const BACKUP_FILE: &str = "settings-backup.ini";
+
+pub fn backup() -> io::Result<()> {
+    let current = store::try_read_kv(SETTINGS_FILE)?;
+    store::write_kv(BACKUP_FILE, &current)
+}
+
+pub fn restore() -> io::Result<()> {
+    if !store::data_dir().join(BACKUP_FILE).is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Create a settings backup first."));
+    }
+    let backup = store::try_read_kv(BACKUP_FILE)?;
+    if backup.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidData, "The backup has no settings.")); }
+    store::write_kv(SETTINGS_FILE, &backup)?;
+    initialize_privacy();
+    Ok(())
+}
+
+pub fn reset() -> io::Result<()> {
+    let defaults = BTreeMap::from([
+        (pages::DISABLED_KEY.into(), PRIVACY_WIDGETS.join(",")),
+        ("widget_privacy_configured".into(), "1".into()),
+    ]);
+    store::write_kv(SETTINGS_FILE, &defaults)
 }
 
 #[cfg(test)]

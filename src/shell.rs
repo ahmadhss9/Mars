@@ -252,6 +252,7 @@ struct App {
     minute: u16,
     mascot: Mascot,
     mascot_enabled: bool,
+    mascot_timer: bool,
     mascot_last: Instant,
     waker: Waker,
     minimal: bool,
@@ -458,6 +459,7 @@ impl App {
             || self.monitor != settings.monitor;
         self.geometry = settings.geometry;
         self.appearance = settings.appearance;
+        self.appearance.reduce_motion |= settings.low_resource;
         if first_load { self.manual_hidden = !settings.runtime.show_on_launch; }
         if !self.runtime.island_enabled && settings.runtime.island_enabled { self.manual_hidden = false; }
         self.runtime = settings.runtime;
@@ -991,6 +993,20 @@ impl App {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
+            }
+        }
+        self.sync_mascot_timer();
+    }
+
+    fn sync_mascot_timer(&mut self) {
+        let needed = self.island_visible && self.mascot_enabled && !self.widgets_paused && !self.appearance.reduce_motion;
+        if needed == self.mascot_timer { return; }
+        unsafe {
+            if needed {
+                self.mascot_timer = SetTimer(self.hwnd, TIMER_MASCOT, 500, None) != 0;
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_MASCOT);
+                self.mascot_timer = false;
             }
         }
     }
@@ -2189,6 +2205,7 @@ pub fn run() -> Result<()> {
             minute: GetLocalTime().wMinute,
             mascot: Mascot::new(),
             mascot_enabled: true,
+            mascot_timer: false,
             mascot_last: Instant::now(),
             waker,
             minimal: false,
@@ -2232,7 +2249,6 @@ pub fn run() -> Result<()> {
         let _ = RegisterDragDrop(hwnd, &droptarget::create(Box::new(ShellDrop)));
         with_app(App::guard_z_order);
         SetTimer(hwnd, TIMER_TICK, 1000, None);
-        SetTimer(hwnd, TIMER_MASCOT, 500, None);
         if wants_dashboard(std::env::args_os(), Settings::load().runtime) {
             let _ = dashboard::show(hwnd, Panel::Overview);
             with_app(App::update_dashboard);

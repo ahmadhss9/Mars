@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
+use std::time::{Duration, Instant};
 
 use ada_core::{pages, store, worker::{self, ShellCmd}};
 use windows::core::{w, HSTRING, PCWSTR, Result};
@@ -14,7 +15,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::settings;
+use crate::{diagnostics, settings};
 
 const CLASS: PCWSTR = w!("MARSDashboard");
 const RAIL: i32 = 192;
@@ -58,7 +59,8 @@ pub struct Status {
 #[derive(Clone, Copy)]
 enum Action {
     Flag(&'static str), Feature(&'static str), Choice(pages::Choice),
-    ApplyMedia, VisitProject, ApplyStartup, Navigate(Panel), ToggleIsland, MoveWidget(isize),
+    ApplyMedia, VisitProject, VisitNotices, ApplyStartup, Navigate(Panel), ToggleIsland, MoveWidget(isize),
+    Backup, Restore, Reset, OpenSettingsFolder,
 }
 
 #[derive(Clone, Copy)]
@@ -87,6 +89,9 @@ struct Window {
     nav: Vec<Control>,
     body: Vec<Control>,
     scroll: i32,
+    monitor: diagnostics::Monitor,
+    metrics_at: Option<Instant>,
+    usage_enabled: bool,
 }
 
 thread_local! {
@@ -149,6 +154,7 @@ pub fn update(status: Status) {
                     window.status = status;
                     window.update_status();
                 }
+                window.update_metrics();
             }
         }
     });
@@ -173,9 +179,16 @@ pub fn startup_result(enabled: bool, saved: bool) {
 
 pub fn sync_preferences() {
     WINDOW.with(|slot| {
-        let Ok(slot) = slot.try_borrow() else { return };
-        let Some(window) = slot.as_ref() else { return };
+        let Ok(mut slot) = slot.try_borrow_mut() else { return };
+        let Some(window) = slot.as_mut() else { return };
         let values = store::read_kv(store::SETTINGS_FILE);
+        let usage = flag_on(&values, "monitor_usage", true);
+        if usage != window.usage_enabled {
+            window.usage_enabled = usage;
+            window.metrics_at = None;
+            window.monitor = diagnostics::Monitor::default();
+            window.update_metrics();
+        }
         for item in &window.body {
             let checked = match item.action {
                 Some(Action::Flag(key)) => settings::FLAGS.iter().find(|flag| flag.key == key)
@@ -207,7 +220,8 @@ impl Window {
             let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(icon.0 as isize));
             Self { hwnd, shell, panel: Panel::Overview, dpi, fonts: fonts(dpi), bg: CreateSolidBrush(BG),
                 side: CreateSolidBrush(SIDE), active: CreateSolidBrush(ACTIVE), card: CreateSolidBrush(CARD), icon, status: Status::default(),
-                nav: Vec::new(), body: Vec::new(), scroll: 0 }
+                nav: Vec::new(), body: Vec::new(), scroll: 0, monitor: diagnostics::Monitor::default(),
+                metrics_at: None, usage_enabled: true }
         };
         for (index, (_, name)) in Panel::ALL.iter().enumerate() {
             let control = window.child(NAV + index as u16, w!("BUTTON"), name, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
@@ -249,6 +263,8 @@ impl Window {
         for control in self.body.drain(..) { unsafe { let _ = DestroyWindow(control.hwnd); } }
         self.panel = panel;
         self.scroll = 0;
+        self.metrics_at = None;
+        self.monitor = diagnostics::Monitor::default();
         self.label(panel.title(), [X, 33, 560, 48], Style::Heading);
         let values = store::read_kv(store::SETTINGS_FILE);
         let mut y = 104;
@@ -307,22 +323,44 @@ impl Window {
                 for key in ["background", "island_accent", "glass_opacity"] { self.pick(key, &values, &mut y); }
                 for key in ["glass_effects", "accent_glow", "mascot"] { self.flag(key, &values, &mut y); }
             }
-            Panel::Performance => self.flag("reduce_motion", &values, &mut y),
+            Panel::Performance => {
+                self.flag("reduce_motion", &values, &mut y);
+                self.flag("low_resource", &values, &mut y);
+                self.flag("monitor_usage", &values, &mut y);
+                self.usage_enabled = flag_on(&values, "monitor_usage", true);
+                y += 15;
+                for (index, label) in ["Working set", "Peak working set", "CPU (one logical core)"].into_iter().enumerate() {
+                    self.label(label, [X, y, 185, 28], Style::Normal);
+                    self.body.push(self.child(283 + index as u16, w!("STATIC"), "", WINDOW_STYLE(0),
+                        [X + 197, y, 210, 28], Style::Quiet, None));
+                    y += 35;
+                }
+            }
             Panel::Background => {
                 self.check("Start with Windows", Action::ApplyStartup, self.status.startup, &mut y);
                 for key in ["start_minimized", "show_island_on_launch", "run_background", "close_to_tray", "show_tray"] { self.flag(key, &values, &mut y); }
             }
-            Panel::General => self.flag("updates", &values, &mut y),
+            Panel::General => {
+                self.flag("updates", &values, &mut y);
+                self.flag("logging", &values, &mut y);
+                y += 12;
+                self.button("Back up settings", Action::Backup, &mut y);
+                self.button("Restore settings backup", Action::Restore, &mut y);
+                self.button("Reset preferences", Action::Reset, &mut y);
+                self.button("Open settings folder", Action::OpenSettingsFolder, &mut y);
+            }
             Panel::About => {
                 self.label(concat!("Version ", env!("CARGO_PKG_VERSION")), [X, y, 290, 26], Style::Normal);
                 y += 38;
                 self.label("Apache License 2.0", [X, y, 290, 26], Style::Quiet);
                 y += 44;
                 self.button("View project on GitHub", Action::VisitProject, &mut y);
+                self.button("Third-party notices", Action::VisitNotices, &mut y);
             }
         }
         self.body.push(self.child(STATUS, w!("STATIC"), "", WINDOW_STYLE(0), [X, y + 12, 580, 35], Style::Quiet, None));
         self.update_status();
+        self.update_metrics();
         self.layout();
         unsafe { let _ = InvalidateRect(self.hwnd, None, true); }
         for control in &self.nav { unsafe { let _ = InvalidateRect(control.hwnd, None, true); } }
@@ -407,6 +445,29 @@ impl Window {
                 unsafe { let _ = windows::Win32::UI::Shell::ShellExecuteW(self.hwnd, w!("open"), w!("https://github.com/ahmadhss9/Mars"), None, None, SW_SHOWNORMAL); }
                 return;
             }
+            Action::VisitNotices => {
+                unsafe { let _ = windows::Win32::UI::Shell::ShellExecuteW(self.hwnd, w!("open"), w!("https://github.com/ahmadhss9/Mars/blob/main/NOTICE"), None, None, SW_SHOWNORMAL); }
+                return;
+            }
+            Action::OpenSettingsFolder => {
+                let path = HSTRING::from(store::data_dir().as_os_str());
+                unsafe { let _ = windows::Win32::UI::Shell::ShellExecuteW(self.hwnd, w!("open"), &path, None, None, SW_SHOWNORMAL); }
+                return;
+            }
+            Action::Backup => {
+                match settings::backup() {
+                    Ok(()) => self.notice("Saved settings-backup.ini in the settings folder."),
+                    Err(error) => self.notice(&format!("Could not back up settings. {error}")),
+                }
+                return;
+            }
+            Action::Restore | Action::Reset => {
+                let restoring = matches!(action, Action::Restore);
+                let prompt = if restoring { w!("Replace your current preferences with the saved backup?") }
+                    else { w!("Reset MARS preferences to their defaults?") };
+                if unsafe { MessageBoxW(self.hwnd, prompt, w!("MARS preferences"), MB_YESNO | MB_DEFBUTTON2) } != IDYES { return; }
+                if restoring { settings::restore() } else { settings::reset() }
+            }
             Action::Navigate(panel) => { self.open_panel(panel); return; }
             Action::ToggleIsland => {
                 unsafe { let _ = PostMessageW(self.shell, crate::shell::WM_TOGGLE_ISLAND, WPARAM(0), LPARAM(0)); }
@@ -438,7 +499,10 @@ impl Window {
                 worker::send(ShellCmd::ReloadSettings);
                 self.notice("Settings applied.");
             }
-            Err(error) => self.notice(&format!("Settings could not be saved. {error}")),
+            Err(error) => {
+                diagnostics::log("A dashboard settings operation failed");
+                self.notice(&format!("Settings could not be saved. {error}"));
+            }
         }
     }
 
@@ -464,6 +528,19 @@ impl Window {
             }
             _ => {}
         }
+    }
+
+    fn update_metrics(&mut self) {
+        if self.panel != Panel::Performance || self.metrics_at.is_some_and(|when| when.elapsed() < Duration::from_secs(1)) { return; }
+        let sample = self.usage_enabled.then(|| self.monitor.sample());
+        let format = |number: Option<f64>, unit| number.map_or_else(|| "—".into(), |number| format!("{number:.2}{unit}"));
+        let values = sample.map(|sample| [format(sample.working_mib, " MiB"), format(sample.peak_mib, " MiB"), format(sample.cpu_percent, "%")]);
+        for index in 0..3 {
+            if let Some(item) = self.body.iter().find(|item| item.id == 283 + index as u16) {
+                set_text(item.hwnd, values.as_ref().map_or("Off", |values| &values[index]));
+            }
+        }
+        self.metrics_at = Some(Instant::now());
     }
 
     fn layout(&mut self) {
