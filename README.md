@@ -6,15 +6,16 @@ MARS is a native Windows desktop island that puts media, a quick overview, and e
 
 ## Download
 
-Get the [v0.1.0 release](https://github.com/ahmadhss9/Mars/releases/tag/v0.1.0) for x64 Windows. The installer adds a Start menu shortcut and offers optional startup at sign-in. The portable `mars.exe` runs directly. This release was tested on Windows 11.
+Get the [latest release](https://github.com/ahmadhss9/Mars/releases/latest) for x64 Windows. The installer adds a Start menu shortcut and offers optional startup at sign-in. The portable `mars.exe` runs directly. Each release includes a SHA-256 checksum manifest.
 
 ## What you can do
 
 - Click the island to open it. Click outside or press Escape to close it. Enable **Expand on hover** if you prefer hover.
-- Pick a display from the tray and place the island at the top left, center, or right. Adjust its collapsed size, margin, always-on-top behavior, and fullscreen visibility in Settings.
-- Choose a solid, translucent, or glass appearance. Customize opacity, accent color, glow, and motion. Glass can use an acrylic backdrop on supported Windows versions.
-- Use the island's media controls, file shelf, calendar, to-do list, and focus timer. Enable or disable individual pages in Settings.
-- Right-click the MARS tray icon to manage startup, monitor selection, appearance, and exit.
+- Open the **MARS Dashboard** from the Start menu, by launching `mars.exe`, or with **Open MARS** in the tray. Use the sidebar to navigate settings.
+- Use **Island** to set position, size, margin, expansion, always-on-top, and fullscreen behavior. Pick a display from the tray. Use **Appearance** to change the backdrop, opacity, accent, and glow.
+- Use **Widgets** to enable and reorder island pages, or pause optional widgets. Clipboard, notifications, and camera or microphone status require opt-in.
+- Use **Startup & background** to manage sign-in, close-to-tray behavior, and island visibility. Use **Performance** to see CPU and memory usage and reduce motion.
+- Use **General** to back up, restore, or reset preferences and enable the local diagnostic log.
 
 ## Run from source
 
@@ -28,16 +29,11 @@ cargo test --locked
 
 MARS stores settings in `%APPDATA%\MARS` and machine-local data in `%LOCALAPPDATA%\MARS`.
 
-## Smart Media in the current source build
+## Smart Media
 
 Open **Media** from the island and click **Auto** to choose a playback session. Select **Automatic** to follow Windows again. If the selected session closes, MARS returns to automatic selection. The Media page enables play/pause, previous, next, stop, seeking, shuffle, and repeat as each session exposes them. Drag the progress handle to seek.
 
-To customize automatic selection, add these optional keys to `%APPDATA%\MARS\settings.txt` and restart MARS. Use the app names shown in the source picker or Windows application IDs. Entries are case-insensitive.
-
-```ini
-media_preferred_app=Spotify
-media_excluded_apps=VLC media player,Microsoft Edge
-```
+In the dashboard's **Media** page, enter a preferred app and any apps to exclude, then click **Apply media settings**. Use names from the source picker or Windows app IDs. Enter multiple exclusions separated by commas. Changes apply to the running app.
 
 ## License
 
