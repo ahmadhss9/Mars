@@ -43,13 +43,15 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub fn load() -> Self {
-        let settings = store::read_kv(SETTINGS_FILE);
-        let preferred = settings.get("media_preferred_app").filter(|value| !value.trim().is_empty())
-            .map(|value| value.trim().to_lowercase());
-        let excluded = settings.get("media_excluded_apps").map_or_else(Vec::new, |list| {
-            list.split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_lowercase).collect()
-        });
-        Self { policy: Policy { preferred, excluded }, ..Self::default() }
+        Self { policy: Policy::load(), ..Self::default() }
+    }
+
+    pub fn reload_policy(&mut self) -> bool {
+        let policy = Policy::load();
+        if policy == self.policy { return false; }
+        self.entries.retain(|entry| !policy.excludes(&entry.app_id, &entry.source.label));
+        self.policy = policy;
+        true
     }
 
     pub fn refresh(&mut self, manager: &Manager) {
@@ -114,13 +116,23 @@ impl Sessions {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct Policy {
     preferred: Option<String>,
     excluded: Vec<String>,
 }
 
 impl Policy {
+    fn load() -> Self {
+        let settings = store::read_kv(SETTINGS_FILE);
+        let preferred = settings.get("media_preferred_app").filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_lowercase());
+        let excluded = settings.get("media_excluded_apps").map_or_else(Vec::new, |list| {
+            list.split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_lowercase).collect()
+        });
+        Self { preferred, excluded }
+    }
+
     fn excludes(&self, app_id: &str, app_name: &str) -> bool {
         self.excluded.iter().any(|excluded| Self::matches(excluded, app_id, app_name))
     }

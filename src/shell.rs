@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::dashboard::{self, Panel};
 use crate::desktop_clock::DesktopClock;
 use crate::droptarget::{self, DropData, DropHandler};
 use crate::identity;
@@ -39,6 +40,8 @@ use ada_core::store;
 use ada_core::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
 
 const WM_APP_TRAY: u32 = WM_APP + 2;
+pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 5;
+pub const WM_SET_STARTUP: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -53,6 +56,7 @@ const MENU_MONITOR_FIRST: usize = 5;
 /// Tray "Background" submenu ids: MENU_BG_FIRST + index into `Background::ALL`.
 const MENU_BG_FIRST: usize = 40;
 const MENU_UPDATE: usize = 4_000;
+const MENU_OPEN: usize = 4_001;
 /// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
 const HOTKEY_NEXT: i32 = 1;
 const HOTKEY_PREV: i32 = 2;
@@ -485,6 +489,7 @@ impl App {
                 .min(self.pages.len() - 1);
             self.keyboard = false;
         }
+        for page in &mut self.pages { page.settings_changed(); }
         self.refresh_activity();
         self.update_targets();
         if first_load {
@@ -496,6 +501,18 @@ impl App {
         } else if !self.animating {
             self.redraw();
         }
+        self.update_dashboard();
+    }
+
+    fn update_dashboard(&mut self) {
+        if !dashboard::visible() { return; }
+        dashboard::update(dashboard::Status {
+            island: !self.hidden_for_fullscreen,
+            media: self.pages.iter().find_map(|page| page.now_playing()).unwrap_or_default(),
+            widgets: self.page_ids.iter().filter(|id| !matches!(**id, "overview" | "media" | "settings")).count()
+                + usize::from(self.desktop_clock.is_some()),
+            startup: startup_enabled(),
+        });
     }
 
     fn set_setting(&mut self, key: &str, value: &str) {
@@ -1443,6 +1460,7 @@ impl App {
         if redraw && !self.animating {
             self.redraw();
         }
+        self.update_dashboard();
     }
 
     fn on_wake(&mut self) {
@@ -1454,6 +1472,7 @@ impl App {
         if redraw && !self.animating {
             self.redraw();
         }
+        self.update_dashboard();
     }
 
     fn end_keyboard(&mut self) {
@@ -1543,6 +1562,8 @@ impl App {
     fn show_tray_menu(&mut self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open MARS"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let available = if self.updates_enabled { update::available() } else { None };
             if let Some(update) = &available {
                 let label = HSTRING::from(format!("Download MARS {}", update.version));
@@ -1598,6 +1619,7 @@ impl App {
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, None);
             let _ = DestroyMenu(menu);
             match cmd.0 as usize {
+                MENU_OPEN => { let _ = PostMessageW(self.hwnd, WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0)); }
                 MENU_UPDATE => {
                     if let Some(update) = available {
                         let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(update.url), None, None, SW_SHOWNORMAL);
@@ -1898,7 +1920,18 @@ fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_OPEN_DASHBOARD {
+        let _ = dashboard::show(hwnd, Panel::Overview);
+        with_app(App::update_dashboard);
+        return LRESULT(0);
+    }
+    if msg == WM_SET_STARTUP {
+        set_startup(wparam.0 != 0);
+        with_app(App::update_dashboard);
+        return LRESULT(0);
+    }
     if msg == WM_DESTROY {
+        dashboard::close();
         island_input::watch(None);
         unsafe {
             let _ = RevokeDragDrop(hwnd);
@@ -2096,6 +2129,10 @@ pub fn run() -> Result<()> {
         with_app(App::guard_z_order);
         SetTimer(hwnd, TIMER_TICK, 1000, None);
         SetTimer(hwnd, TIMER_MASCOT, 500, None);
+        if !std::env::args_os().any(|arg| arg == "--background") {
+            let _ = dashboard::show(hwnd, Panel::Overview);
+            with_app(App::update_dashboard);
+        }
         // Development aid: `MARS_TEST_PEEK=1` shows a sample peek at startup.
         if std::env::var_os("MARS_TEST_PEEK").is_some() {
             worker::peek(Peek {
@@ -2114,8 +2151,10 @@ pub fn run() -> Result<()> {
                 -1 => break Err(windows::core::Error::from_win32()),
                 0 => break Ok(()),
                 _ => {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    if !dashboard::handle_keys(&msg) {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
         };

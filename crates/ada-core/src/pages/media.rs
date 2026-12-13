@@ -146,6 +146,7 @@ enum Cmd {
     Refresh,
     RefreshSources,
     Metadata,
+    Preferences,
     Visible,
     Stop,
     Select(Option<SessionId>),
@@ -313,7 +314,8 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
             break;
         }
         let reconcile = Instant::now() >= reconcile_at;
-        let sources_changed = reconcile || cmds.iter().any(|cmd| matches!(cmd, Cmd::RefreshSources | Cmd::Control(..)));
+        let preferences = cmds.iter().any(|cmd| matches!(cmd, Cmd::Preferences)) && state.sessions.reload_policy();
+        let sources_changed = reconcile || preferences || cmds.iter().any(|cmd| matches!(cmd, Cmd::RefreshSources | Cmd::Control(..)));
         if sources_changed {
             state.sessions.refresh(&manager);
             if state.selection.is_some_and(|id| !state.sessions.contains(id)) {
@@ -338,7 +340,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
                     }
                 }
                 Cmd::Refresh => update = true,
-                Cmd::RefreshSources | Cmd::Metadata | Cmd::Visible | Cmd::Stop => {}
+                Cmd::RefreshSources | Cmd::Metadata | Cmd::Preferences | Cmd::Visible | Cmd::Stop => {}
             }
         }
         if !update {
@@ -1136,6 +1138,22 @@ fn source_label(id: &str) -> String {
 impl Page for MediaPage {
     fn title(&self) -> String {
         "Media".to_string()
+    }
+
+    fn settings_changed(&mut self) {
+        let _ = self.cmd_tx.send(Cmd::Preferences);
+    }
+
+    fn now_playing(&self) -> Option<String> {
+        let snapshot = self.snap.as_ref()?;
+        let source = self.source(snapshot.session).map_or_else(|| source_label(&snapshot.source), |app| app.label.clone());
+        let track = if snapshot.title.is_empty() { &source } else { &snapshot.title };
+        Some(match (snapshot.artist.is_empty(), snapshot.playback.playing) {
+            (true, true) => track.clone(),
+            (true, false) => format!("{track} · paused"),
+            (false, true) => format!("{track} · {}", snapshot.artist),
+            (false, false) => format!("{track} · {} · paused", snapshot.artist),
+        })
     }
 
     fn poll(&mut self) -> bool {

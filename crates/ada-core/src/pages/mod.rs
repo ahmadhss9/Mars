@@ -58,6 +58,10 @@ pub trait Page {
     /// Shown at the top-left of the expanded notch.
     fn title(&self) -> String;
 
+    fn settings_changed(&mut self) {}
+
+    fn now_playing(&self) -> Option<String> { None }
+
     /// Drains background results. Return true if a redraw is needed.
     fn poll(&mut self) -> bool {
         false
