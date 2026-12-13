@@ -49,7 +49,7 @@ pub const CHOICES: &[Choice] = &[
         default: Background::DEFAULT.key(),
     },
     Choice {
-        label: "Island position",
+        label: "Startup position",
         key: "island_position",
         options: &[("left", "Top left"), ("center", "Top center"), ("right", "Top right")],
         default: "center",

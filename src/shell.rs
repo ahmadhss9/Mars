@@ -39,12 +39,14 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 5;
 pub const WM_SET_STARTUP: u32 = WM_APP + 6;
 pub const WM_TOGGLE_ISLAND: u32 = WM_APP + 7;
+pub const WM_RESET_ISLAND_POSITION: u32 = WM_APP + 8;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_COLLAPSE: usize = 3;
 const TIMER_MASCOT: usize = 4;
 const TIMER_PEEK: usize = 5;
+const TIMER_ISLAND_PRESS: usize = 6;
 const MENU_STARTUP: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
@@ -124,6 +126,40 @@ struct Monitor {
     primary: bool,
 }
 
+struct FloatingIsland {
+    monitor: HMONITOR,
+    work: RECT,
+    origin: POINT,
+}
+
+#[derive(Clone, Copy)]
+struct IslandPress {
+    start: POINT,
+    grab: Point,
+    moving: bool,
+    opens_on_click: bool,
+}
+
+impl IslandPress {
+    fn origin_at(self, cursor: POINT, scale: f32) -> POINT {
+        POINT {
+            x: cursor.x - (self.grab.x * scale).round() as i32,
+            y: cursor.y - (self.grab.y * scale).round() as i32,
+        }
+    }
+}
+
+fn floating_origin(origin: POINT, work: RECT, panel: Rect, scale: f32) -> POINT {
+    let left = (panel.x * scale).floor() as i32;
+    let right = (panel.right() * scale).ceil() as i32;
+    let bottom = (panel.bottom() * scale).ceil() as i32;
+    let min_x = work.left - left;
+    POINT {
+        x: origin.x.clamp(min_x, (work.right - right).max(min_x)),
+        y: origin.y.clamp(work.top, (work.bottom - bottom).max(work.top)),
+    }
+}
+
 fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         let mut info = MONITORINFOEXW::default();
@@ -156,7 +192,7 @@ fn selected_monitor<'a>(monitors: &'a [Monitor], device: Option<&str>) -> Option
         .or_else(|| monitors.iter().find(|m| m.primary))
 }
 
-fn fullscreen_on_island_monitor(island: HWND) -> bool {
+fn fullscreen_on_island_monitor(island: HWND, floating_monitor: Option<HMONITOR>) -> bool {
     unsafe {
         let foreground = GetForegroundWindow();
         if foreground.is_invalid() || foreground == island || foreground == GetShellWindow()
@@ -171,7 +207,7 @@ fn fullscreen_on_island_monitor(island: HWND) -> bool {
 
         let mut bounds = RECT::default();
         let mut monitor = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let display = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
+        let display = floating_monitor.unwrap_or_else(|| MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST));
         GetWindowRect(foreground, &mut bounds).is_ok()
             && GetMonitorInfoW(display, &mut monitor).as_bool()
             && bounds.left <= monitor.rcMonitor.left
@@ -215,6 +251,8 @@ struct App {
     scale: f32,
     monitor: Option<String>,
     geometry: IslandGeometry,
+    floating: Option<FloatingIsland>,
+    island_press: Option<IslandPress>,
     always_on_top: bool,
     hide_in_fullscreen: bool,
     /// 0 = collapsed, 1 = expanded panel (drives the expanded content fade).
@@ -391,7 +429,9 @@ impl App {
                 while self.peeks.len() > 1 {
                     self.peeks.pop_front();
                 }
-                if !self.opened_by_click && !self.hovering && !self.keyboard && !self.dragging && !self.cursor_inside() {
+                if self.island_press.is_none() && !self.opened_by_click && !self.hovering
+                    && !self.keyboard && !self.dragging && !self.cursor_inside()
+                {
                     self.set_expanded(false);
                 }
             }
@@ -544,7 +584,7 @@ impl App {
         dashboard::sync_preferences();
         self.guard_z_order();
         if placement_changed {
-            self.place_window();
+            self.reset_island_position();
         } else if !self.animating {
             self.redraw();
         }
@@ -584,7 +624,12 @@ impl App {
 
     fn place_window(&mut self) {
         let monitors = monitors();
-        if let Some(monitor) = selected_monitor(&monitors, self.monitor.as_deref()) {
+        let floating_monitor = self.floating.as_ref().and_then(|floating|
+            monitors.iter().find(|monitor| monitor.handle == floating.monitor));
+        if floating_monitor.is_none() {
+            self.floating = None;
+        }
+        if let Some(monitor) = floating_monitor.or_else(|| selected_monitor(&monitors, self.monitor.as_deref())) {
             let mut dpi_x = 0;
             let mut dpi_y = 0;
             unsafe {
@@ -603,14 +648,29 @@ impl App {
                 let applied_scale = if replacement.is_some() { scale } else { self.scale };
                 let (px_w, px_h) = window_size(applied_scale);
                 let available_x = (work.right - work.left - px_w).max(0);
-                let x = work.left + match self.geometry.position {
+                let preset_x = work.left + match self.geometry.position {
                     Position::Left => 0,
                     Position::Center => available_x / 2,
                     Position::Right => available_x,
                 } + dev_offset_x();
-                let y = work.top + (f32::from(self.geometry.top_margin) * applied_scale).round()
+                let preset_y = work.top + (f32::from(self.geometry.top_margin) * applied_scale).round()
                     .min((work.bottom - work.top - px_h).max(0) as f32) as i32;
-                let moved = SetWindowPos(self.hwnd, None, x, y, px_w, px_h, SWP_NOACTIVATE | SWP_NOZORDER);
+                let panel = self.panel();
+                let origin = if let Some(floating) = &mut self.floating {
+                    floating.work = work;
+                    if applied_scale != self.scale {
+                        if let Some(press) = self.island_press.filter(|press| press.moving) {
+                            let mut cursor = POINT::default();
+                            if GetCursorPos(&mut cursor).is_ok() {
+                                floating.origin = press.origin_at(cursor, applied_scale);
+                            }
+                        }
+                    }
+                    floating_origin(floating.origin, work, panel, applied_scale)
+                } else {
+                    POINT { x: preset_x, y: preset_y }
+                };
+                let moved = SetWindowPos(self.hwnd, None, origin.x, origin.y, px_w, px_h, SWP_NOACTIVATE | SWP_NOZORDER);
                 if let Some((hwnd, gfx)) = replacement {
                     if moved.is_ok() {
                         let old_hwnd = std::mem::replace(&mut self.gfx_hwnd, hwnd);
@@ -627,6 +687,26 @@ impl App {
         }
         self.update_region();
         self.redraw();
+    }
+
+    fn reset_island_position(&mut self) {
+        self.end_island_press(false);
+        self.floating = None;
+        self.place_window();
+    }
+
+    fn move_floating(&self) {
+        let Some(floating) = &self.floating else { return };
+        let origin = floating_origin(floating.origin, floating.work, self.panel(), self.scale);
+        let mut bounds = RECT::default();
+        unsafe {
+            if GetWindowRect(self.hwnd, &mut bounds).is_ok()
+                && (bounds.left != origin.x || bounds.top != origin.y)
+            {
+                let _ = SetWindowPos(self.hwnd, None, origin.x, origin.y, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
     }
 
     /// The fully expanded panel, used to lay out expanded content.
@@ -936,7 +1016,7 @@ impl App {
 
     fn guard_z_order(&mut self) {
         let visible = self.runtime.island_enabled && !self.manual_hidden
-            && !(self.hide_in_fullscreen && fullscreen_on_island_monitor(self.hwnd));
+            && !(self.hide_in_fullscreen && fullscreen_on_island_monitor(self.hwnd, self.floating.as_ref().map(|floating| floating.monitor)));
         if visible != self.island_visible {
             self.island_visible = visible;
             unsafe {
@@ -945,6 +1025,7 @@ impl App {
             if visible {
                 self.redraw();
             } else {
+                self.end_island_press(false);
                 self.hovering = false;
                 self.dismiss(false);
             }
@@ -1087,6 +1168,7 @@ impl App {
         if !self.island_visible {
             return;
         }
+        self.move_floating();
         self.update_region();
         let panel = self.panel();
         let t = self.expand.value;
@@ -1365,6 +1447,10 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, pt: Point) {
+        if self.island_press.is_some() {
+            self.move_island_press();
+            return;
+        }
         if !self.hovering {
             self.hovering = true;
             self.track_leave();
@@ -1387,6 +1473,7 @@ impl App {
     /// while the cursor is still inside, so collapsing waits briefly and then
     /// re-checks the real cursor position.
     fn on_mouse_leave(&mut self) {
+        if self.island_press.is_some() { return; }
         self.hovering = false;
         let redraw = self.page_mouse(Mouse::Leave);
         unsafe {
@@ -1407,9 +1494,89 @@ impl App {
             return;
         }
         self.set_page_hotkeys(false);
-        if !self.opened_by_click && !self.keyboard && !self.dragging && !self.pinned && !self.pages[self.current].editing() {
+        if self.island_press.is_none() && !self.opened_by_click && !self.keyboard && !self.dragging
+            && !self.pinned && !self.pages[self.current].editing()
+        {
             self.set_expanded(false);
         }
+    }
+
+    fn begin_island_press(&mut self, pt: Point) -> bool {
+        let collapsed = self.expand.target <= 0.5;
+        let expanded = self.expanded_panel();
+        let title = Rect::new(expanded.x, 0.0, 124.0, theme::HEADER_H);
+        if !self.panel().contains(pt) || !(collapsed || (self.is_expanded() && title.contains(pt))) {
+            return false;
+        }
+        let mut cursor = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut cursor).is_err() { return false; }
+            let _ = SetCapture(self.hwnd);
+            if GetCapture() != self.hwnd { return false; }
+            let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
+            // A non-activating window can miss mouse messages when the pointer
+            // jumps beyond its region. Track the pointer while the button is held.
+            if primary_button_down() { SetTimer(self.hwnd, TIMER_ISLAND_PRESS, 16, None); }
+        }
+        self.island_press = Some(IslandPress { start: cursor, grab: pt, moving: false, opens_on_click: collapsed });
+        true
+    }
+
+    fn move_island_press(&mut self) {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            self.move_island_press_to(cursor);
+        }
+    }
+
+    fn move_island_press_to(&mut self, cursor: POINT) {
+        let Some(mut press) = self.island_press else { return };
+        unsafe {
+            if !press.moving
+                && (cursor.x - press.start.x).abs() < GetSystemMetrics(SM_CXDRAG).max(1)
+                && (cursor.y - press.start.y).abs() < GetSystemMetrics(SM_CYDRAG).max(1)
+            {
+                return;
+            }
+        }
+        press.moving = true;
+        self.island_press = Some(press);
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let origin = press.origin_at(cursor, self.scale);
+        if let Some(floating) = self.floating.as_mut().filter(|floating| floating.monitor == monitor) {
+            if floating.origin.x == origin.x && floating.origin.y == origin.y { return; }
+            floating.origin = origin;
+            self.move_floating();
+        } else {
+            self.floating = Some(FloatingIsland { monitor, origin, work: RECT::default() });
+            self.place_window();
+        }
+    }
+
+    fn poll_island_press(&mut self) {
+        if primary_button_down() {
+            self.move_island_press();
+        } else {
+            self.end_island_press(true);
+        }
+    }
+
+    fn end_island_press(&mut self, click: bool) -> bool {
+        let Some(press) = self.island_press.take() else { return false };
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_ISLAND_PRESS);
+            if GetCapture() == self.hwnd { let _ = ReleaseCapture(); }
+        }
+        if click && !press.moving && press.opens_on_click {
+            self.on_button(press.grab, true, false);
+        }
+        self.hovering = self.cursor_inside();
+        if self.hovering {
+            self.track_leave();
+        } else if self.island_visible {
+            unsafe { SetTimer(self.hwnd, TIMER_COLLAPSE, 250, None); }
+        }
+        true
     }
 
     fn on_button(&mut self, pt: Point, down: bool, double: bool) {
@@ -2001,6 +2168,13 @@ fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
     Point { x: x / scale, y: y / scale }
 }
 
+fn primary_button_down() -> bool {
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 { VK_LBUTTON } else { VK_RBUTTON };
+        GetAsyncKeyState(i32::from(button.0)) < 0
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_OPEN_DASHBOARD {
         let _ = dashboard::show(hwnd, if wparam.0 == 1 { Panel::Island } else { Panel::Overview });
@@ -2015,6 +2189,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     if msg == WM_TOGGLE_ISLAND {
         with_app(App::toggle_island);
+        return LRESULT(0);
+    }
+    if msg == WM_RESET_ISLAND_POSITION {
+        with_app(App::reset_island_position);
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
@@ -2044,9 +2222,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         match msg {
             WM_MOUSEMOVE => app.on_mouse_move(point_from_lparam(lparam, app.scale)),
             WM_MOUSELEAVE => app.on_mouse_leave(),
-            WM_LBUTTONDOWN => app.on_button(point_from_lparam(lparam, app.scale), true, false),
-            WM_LBUTTONDBLCLK => app.on_button(point_from_lparam(lparam, app.scale), true, true),
-            WM_LBUTTONUP => app.on_button(point_from_lparam(lparam, app.scale), false, false),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let point = point_from_lparam(lparam, app.scale);
+                if !app.begin_island_press(point) { app.on_button(point, true, msg == WM_LBUTTONDBLCLK); }
+            }
+            WM_LBUTTONUP => {
+                if app.island_press.is_some() {
+                    let released = unsafe { GetMessagePos() };
+                    app.move_island_press_to(POINT {
+                        x: released as i16 as i32,
+                        y: (released >> 16) as i16 as i32,
+                    });
+                }
+                if !app.end_island_press(true) {
+                    app.on_button(point_from_lparam(lparam, app.scale), false, false);
+                }
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                app.end_island_press(false);
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
                 let mut pt = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
@@ -2073,6 +2267,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_TIMER if wparam.0 == TIMER_COLLAPSE => app.on_collapse_timer(),
             WM_TIMER if wparam.0 == TIMER_MASCOT => app.on_mascot_timer(),
             WM_TIMER if wparam.0 == TIMER_PEEK => app.on_peek_timer(),
+            WM_TIMER if wparam.0 == TIMER_ISLAND_PRESS => app.poll_island_press(),
             WM_HOTKEY => app.on_hotkey(wparam.0 as i32),
             WM_APP_CMD => app.on_commands(),
             WM_APP_WAKE => app.on_wake(),
@@ -2155,6 +2350,8 @@ pub fn run() -> Result<()> {
             scale,
             monitor: None,
             geometry: IslandGeometry::default(),
+            floating: None,
+            island_press: None,
             always_on_top: true,
             hide_in_fullscreen: true,
             expand: Spring::new(0.0, theme::SIZE_STIFFNESS, theme::SIZE_DAMPING),
@@ -2284,6 +2481,16 @@ pub fn reopen_running() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floating_placement_clamps_the_visible_panel_on_scaled_negative_monitor() {
+        let work = RECT { left: -1920, top: -160, right: 0, bottom: 880 };
+        let panel = Rect::new(180.0, 0.0, 420.0, 140.0);
+        let left = floating_origin(POINT { x: -2400, y: -400 }, work, panel, 1.5);
+        let right = floating_origin(POINT { x: -200, y: 1000 }, work, panel, 1.5);
+        assert_eq!((left.x, left.y), (-2190, -160));
+        assert_eq!((right.x, right.y), (-900, 670));
+    }
 
     #[test]
     fn monitor_preference_falls_back_to_primary() {

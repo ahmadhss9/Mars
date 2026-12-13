@@ -59,7 +59,7 @@ pub struct Status {
 #[derive(Clone, Copy)]
 enum Action {
     Flag(&'static str), Feature(&'static str), Choice(pages::Choice),
-    ApplyMedia, VisitProject, VisitNotices, ApplyStartup, Navigate(Panel), ToggleIsland, MoveWidget(isize),
+    ApplyMedia, VisitProject, VisitNotices, ApplyStartup, Navigate(Panel), ToggleIsland, ResetIslandPosition, MoveWidget(isize),
     Backup, Restore, Reset, OpenSettingsFolder,
 }
 
@@ -285,6 +285,7 @@ impl Window {
                 for key in ["island_position", "island_margin", "island_width", "island_height"] { self.pick(key, &values, &mut y); }
                 for key in ["expand_on_hover", "always_on_top", "hide_in_fullscreen", "minimal", "nocapture"] { self.flag(key, &values, &mut y); }
                 self.flag("island_enabled", &values, &mut y);
+                self.button("Return to startup position", Action::ResetIslandPosition, &mut y);
             }
             Panel::Media => {
                 self.check("Enable media integration", Action::Feature("media"), is_enabled(&values, "media"), &mut y);
@@ -471,6 +472,10 @@ impl Window {
             Action::Navigate(panel) => { self.open_panel(panel); return; }
             Action::ToggleIsland => {
                 unsafe { let _ = PostMessageW(self.shell, crate::shell::WM_TOGGLE_ISLAND, WPARAM(0), LPARAM(0)); }
+                return;
+            }
+            Action::ResetIslandPosition => {
+                unsafe { let _ = PostMessageW(self.shell, crate::shell::WM_RESET_ISLAND_POSITION, WPARAM(0), LPARAM(0)); }
                 return;
             }
             Action::MoveWidget(delta) => {
