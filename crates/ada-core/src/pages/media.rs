@@ -7,11 +7,12 @@
 //! The collapsed notch shows a live activity (art, title, audio bars) while
 //! something plays.
 
+mod images;
 mod sessions;
 mod transport;
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -27,7 +28,6 @@ use windows::Media::Control::{
     MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
-use windows::Storage::Streams::DataReader;
 
 use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::http;
@@ -50,6 +50,7 @@ const LYRIC_LINE_H: f32 = 19.0;
 const LYRIC_SCROLL_SECS: f32 = 0.35;
 const MAX_THUMB_BYTES: u32 = 8 * 1024 * 1024;
 const MAX_ART_TRIES: u8 = 6;
+const ART_CACHE_SIZE: usize = 8;
 const GLYPH_MUSIC: &str = "\u{E8D6}";
 const GLYPH_PREV: &str = "\u{E892}";
 const GLYPH_NEXT: &str = "\u{E893}";
@@ -134,10 +135,12 @@ impl Snapshot {
 enum Msg {
     Sources { entries: Vec<Source>, selection: Option<SessionId> },
     Session(Option<Snapshot>),
-    Art { key: u64, bytes: Vec<u8>, tint: Option<Color> },
+    Art { key: u64, art: Artwork },
     Lyrics { key: u64, lyrics: Lyrics },
     ControlRejected(SessionId),
 }
+
+type Artwork = (images::Image, Option<Color>);
 
 enum Cmd {
     Refresh,
@@ -220,6 +223,7 @@ struct WorkerState {
     key: Option<u64>,
     art_loaded: bool,
     art_tries: u8,
+    art_cache: VecDeque<(u64, Artwork)>,
     cache: Arc<Mutex<HashMap<u64, Lyrics>>>,
 }
 
@@ -283,6 +287,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         key: None,
         art_loaded: false,
         art_tries: 0,
+        art_cache: VecDeque::new(),
         cache: Arc::new(Mutex::new(HashMap::new())),
     };
 
@@ -315,7 +320,8 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
                 state.selection = None;
             }
         }
-        let metadata = reconcile || cmds.iter().any(|cmd| matches!(cmd, Cmd::Metadata));
+        let metadata_event = cmds.iter().any(|cmd| matches!(cmd, Cmd::Metadata));
+        let metadata = reconcile || metadata_event;
         let mut update = sources_changed || metadata;
         for cmd in cmds {
             match cmd {
@@ -349,7 +355,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
             state.sent_sources = sources;
             waker.wake();
         }
-        if !refresh(&mut state, metadata, &cmd_tx, &out, &waker) {
+        if !refresh(&mut state, metadata, metadata_event, &cmd_tx, &out, &waker) {
             break;
         }
         // Frequent timeline events should never push the safety reconciliation far into the future.
@@ -370,7 +376,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
 }
 
 /// Reads the current session and sends updates. Returns false when the page is gone.
-fn refresh(state: &mut WorkerState, metadata: bool, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
+fn refresh(state: &mut WorkerState, metadata: bool, metadata_event: bool, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
     let session = state.sessions.active(state.selection).map(|(id, session)| (id, session.clone()));
     let switched = state.sync_subscription(session.as_ref().map(|(id, session)| (*id, session)), cmd_tx);
 
@@ -422,15 +428,34 @@ fn refresh(state: &mut WorkerState, metadata: bool, cmd_tx: &Sender<Cmd>, out: &
         state.art_loaded = false;
         state.art_tries = 0;
         start_lyrics(state, key, title, artist, album, duration, out, waker);
+        if let Some(cached) = state.art_cache.iter().position(|(cached, _)| *cached == key)
+            .and_then(|index| state.art_cache.remove(index))
+        {
+            state.art_loaded = true;
+            if out.send(Msg::Art { key, art: cached.1.clone() }).is_err() {
+                return false;
+            }
+            state.art_cache.push_back(cached);
+        }
     }
 
-    if (new_track || metadata) && !state.art_loaded && state.art_tries < MAX_ART_TRIES {
-        state.art_tries += 1;
-        if let Some(bytes) = props.and_then(read_thumbnail) {
+    if metadata_event || ((new_track || metadata) && !state.art_loaded && state.art_tries < MAX_ART_TRIES) {
+        state.art_tries = state.art_tries.saturating_add(1);
+        let image = props.and_then(|props| props.Thumbnail().ok())
+            .and_then(|cover| images::read_stream(cover, MAX_THUMB_BYTES))
+            .and_then(|bytes| images::artwork(&bytes).ok());
+        if let Some((image, tint)) = image {
             state.art_loaded = true;
-            let tint = art_tint(&bytes).ok().flatten().map(pill_shade);
-            if out.send(Msg::Art { key, bytes, tint }).is_err() {
-                return false;
+            if !state.art_cache.iter().any(|(cached, art)| *cached == key && art.0.key == image.key) {
+                let art = (image, tint.map(pill_shade));
+                state.art_cache.retain(|(cached, _)| *cached != key);
+                if state.art_cache.len() == ART_CACHE_SIZE {
+                    state.art_cache.pop_front();
+                }
+                state.art_cache.push_back((key, art.clone()));
+                if out.send(Msg::Art { key, art }).is_err() {
+                    return false;
+                }
             }
         }
     }
@@ -464,52 +489,6 @@ fn read_timeline(session: &Session, playback: Playback) -> (f32, f32) {
     }
     pos = if dur > 0.0 { pos.clamp(0.0, dur) } else { pos.max(0.0) };
     (pos as f32, dur as f32)
-}
-
-fn read_thumbnail(props: &MediaProps) -> Option<Vec<u8>> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
-    let size = u32::try_from(stream.Size().ok()?).ok()?;
-    if size == 0 || size > MAX_THUMB_BYTES {
-        return None;
-    }
-    let reader = DataReader::CreateDataReader(&stream).ok()?;
-    let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
-    if loaded == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; loaded as usize];
-    reader.ReadBytes(&mut buf).ok()?;
-    Some(buf)
-}
-
-/// Decodes and samples cover art on the media worker, never during drawing.
-fn art_tint(bytes: &[u8]) -> windows::core::Result<Option<Color>> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _com = ComGuard;
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = wic.CreateStream()?;
-        stream.InitializeFromMemory(bytes)?;
-        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        let frame = decoder.GetFrame(0)?;
-        let scaler = wic.CreateBitmapScaler()?;
-        scaler.Initialize(&frame, 32, 32, WICBitmapInterpolationModeFant)?;
-        let converter = wic.CreateFormatConverter()?;
-        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut pixels = [0u8; 32 * 32 * 4];
-        converter.CopyPixels(std::ptr::null(), 32 * 4, &mut pixels)?;
-        Ok(dominant_color(&pixels))
-    }
 }
 
 /// Alpha-weighted 4-bit RGB buckets; muted and dark pixels have less influence.
@@ -750,6 +729,7 @@ struct Layout {
     source: Rect,
     art: Rect,
     title: Rect,
+    app: Rect,
     artist: Rect,
     bar: Rect,
     bar_hit: Rect,
@@ -773,7 +753,8 @@ fn layout(area: Rect) -> Layout {
     Layout {
         source: Rect::new(area.x, area.y, 64.0, 17.0),
         art,
-        title: Rect::new(body.x, area.y + 2.0, body.w, 18.0),
+        title: Rect::new(body.x, area.y + 2.0, body.w - 100.0, 18.0),
+        app: Rect::new(body.right() - 94.0, area.y + 2.0, 94.0, 18.0),
         artist: Rect::new(body.x, area.y + 20.0, body.w, 16.0),
         bar: Rect::new(body.x, area.y + 42.0, body.w, 3.0),
         bar_hit: Rect::new(body.x, area.y + 36.0, body.w, 16.0),
@@ -826,7 +807,7 @@ pub struct MediaPage {
     selection: Option<SessionId>,
     source_picker: bool,
     source_scroll: usize,
-    art: Option<(u64, Vec<u8>, Option<Color>)>,
+    art: Option<Artwork>,
     lyrics: Lyrics,
     show_lyrics: bool,
     plain_scroll: usize,
@@ -1014,7 +995,15 @@ impl MediaPage {
             } else {
                 "Automatic · follows Windows".into()
             };
-            ctx.text(&label, row.inset(8.0, 0.0), TextStyle::new(11.0, Weight::Medium, theme::TEXT));
+            let label_x = if let Some(id) = id {
+                let icon = Rect::new(row.x + 8.0, row.center().y - 6.0, 12.0, 12.0);
+                Self::draw_source_icon(ctx, self.source(id), icon);
+                25.0
+            } else {
+                8.0
+            };
+            ctx.text(&label, Rect::new(row.x + label_x, row.y, row.w - label_x - 22.0, row.h),
+                TextStyle::new(11.0, Weight::Medium, theme::TEXT));
             if selected {
                 ctx.text("✓", row.inset(8.0, 0.0), TextStyle::new(11.0, Weight::Bold, theme::TEXT).align(Align::Right));
             }
@@ -1024,8 +1013,8 @@ impl MediaPage {
     /// Album art (or a placeholder) in `r` with rounded corners.
     fn draw_art(&self, ctx: &mut DrawCtx, r: Rect, radius: f32, background: Color) {
         match &self.art {
-            Some((key, bytes, _)) => {
-                ctx.image_dynamic(*key, bytes, r, 1.0);
+            Some((image, _)) => {
+                ctx.image_dynamic(image.key, &image.bytes, r, 1.0);
                 // Round the corners by painting the notch background over them.
                 let w = radius * 0.42 + 0.6;
                 ctx.stroke_rect(r.inset(-w, -w), radius + w / 2.0, background, w, false);
@@ -1034,6 +1023,18 @@ impl MediaPage {
                 ctx.fill_rect(r, radius, theme::CARD);
                 ctx.text(GLYPH_MUSIC, r, TextStyle::icon((r.h * 0.42).max(8.0), theme::TEXT_FAINT));
             }
+        }
+    }
+
+    fn source(&self, id: SessionId) -> Option<&Source> {
+        self.sources.iter().find(|source| source.id == id)
+    }
+
+    fn draw_source_icon(ctx: &mut DrawCtx, source: Option<&Source>, bounds: Rect) {
+        if let Some(icon) = source.and_then(|source| source.icon.as_ref()) {
+            ctx.image_dynamic(icon.key, &icon.bytes, bounds, 1.0);
+        } else {
+            ctx.text(GLYPH_MUSIC, bounds, TextStyle::icon(8.0, theme::TEXT_DIM));
         }
     }
 
@@ -1118,7 +1119,14 @@ fn fmt_time(secs: f32) -> String {
 
 /// "Spotify.exe" / "Pkg_x!App" -> readable app name.
 fn source_label(id: &str) -> String {
-    let name = id.rsplit('!').next().unwrap_or(id);
+    let filename = id.rsplit(['\\', '/']).next().unwrap_or(id);
+    let name = filename.split('!').next().unwrap_or(filename);
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("microsoft.zunemusic_") || lower == "wmplayer.exe" { return "Windows Media Player".into(); }
+    if lower.starts_with("spotify") { return "Spotify".into(); }
+    if lower.starts_with("chrome") { return "Google Chrome".into(); }
+    if lower.starts_with("msedge") || lower.starts_with("microsoft.microsoftedge_") { return "Microsoft Edge".into(); }
+    if lower == "vlc.exe" { return "VLC media player".into(); }
     let name = name.strip_suffix(".exe").unwrap_or(name);
     if name.is_empty() { "Media app".into() } else { name.into() }
 }
@@ -1140,9 +1148,9 @@ impl Page for MediaPage {
                     redraw = true;
                 }
                 Msg::Session(s) => redraw |= self.apply_session(s),
-                Msg::Art { key, bytes, tint } => {
+                Msg::Art { key, art } => {
                     if self.snap.as_ref().is_some_and(|s| s.key == key) {
-                        self.art = Some((key, bytes, tint));
+                        self.art = Some(art);
                         redraw = true;
                     }
                 }
@@ -1214,6 +1222,12 @@ impl Page for MediaPage {
                 l.title,
                 TextStyle::new(14.0, Weight::Bold, theme::TEXT),
             );
+            let source = self.source(s.session);
+            let fallback = source_label(&s.source);
+            Self::draw_source_icon(ctx, source, Rect::new(l.app.x, l.app.y + 2.0, 14.0, 14.0));
+            ctx.text(source.map_or(fallback.as_str(), |source| &source.label),
+                Rect::new(l.app.x + 18.0, l.app.y, l.app.w - 18.0, l.app.h),
+                TextStyle::new(10.0, Weight::Semibold, theme::TEXT_DIM));
             let mut artist = if s.artist.is_empty() { source_label(&s.source) } else { s.artist.clone() };
             if !s.album.is_empty() && s.album != s.title {
                 if artist.is_empty() {
@@ -1349,15 +1363,19 @@ impl Page for MediaPage {
 
     fn tint(&self) -> Option<Color> {
         self.activity()?;
-        self.art.as_ref().and_then(|(_, _, tint)| *tint)
+        self.art.as_ref().and_then(|(_, tint)| *tint)
     }
 
     fn draw_activity(&mut self, ctx: &mut DrawCtx, notch: Rect) {
         let Some(s) = &self.snap else { return };
-        let cy = notch.y + theme::notch::COLLAPSED_H / 2.0;
+        let cy = notch.center().y;
 
         let art = Rect::new(notch.x + 11.0, cy - 10.0, 20.0, 20.0);
         self.draw_art(ctx, art, 5.0, self.tint().unwrap_or(theme::BG));
+        let source = self.source(s.session);
+        let badge = Rect::new(art.right() - 7.0, art.bottom() - 8.0, 11.0, 11.0);
+        ctx.fill_rect(badge, 3.0, theme::BG);
+        Self::draw_source_icon(ctx, source, badge.inset(1.0, 1.0));
 
         // Four audio bars, flat while paused.
         const BARS: usize = 4;
@@ -1384,12 +1402,15 @@ impl Page for MediaPage {
 
         let title_x = art.right() + 8.0;
         let title_w = bars_x - 8.0 - title_x;
-        if title_w > 24.0 && !s.title.is_empty() {
+        if title_w > 24.0 {
+            let fallback = source_label(&s.source);
+            let artist = if s.artist.is_empty() { source.map_or(fallback.as_str(), |source| &source.label) } else { &s.artist };
             ctx.text(
-                &s.title,
-                Rect::new(title_x, cy - 8.0, title_w, 16.0),
+                if s.title.is_empty() { "Unknown title" } else { &s.title },
+                Rect::new(title_x, cy - 12.0, title_w, 12.0),
                 TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM),
             );
+            ctx.text(artist, Rect::new(title_x, cy, title_w, 11.0), TextStyle::new(9.0, Weight::Regular, theme::TEXT_FAINT));
         }
     }
 
@@ -1479,7 +1500,7 @@ mod tests {
 
     #[test]
     fn art_tint_decodes_bmp_after_invalid_input() {
-        assert!(art_tint(&[]).is_err());
+        assert!(images::artwork(&[]).is_err());
         let mut bmp = vec![0u8; 70];
         bmp[..2].copy_from_slice(b"BM");
         bmp[2..6].copy_from_slice(&70u32.to_le_bytes());
@@ -1493,7 +1514,9 @@ mod tests {
         for offset in [54, 57, 62, 65] {
             bmp[offset + 2] = 255;
         }
-        assert_eq!(art_tint(&bmp).unwrap(), Some(Color::rgba(1.0, 0.0, 0.0, 1.0)));
+        let (image, tint) = images::artwork(&bmp).unwrap();
+        assert_eq!(&image.bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(tint, Some(Color::rgba(1.0, 0.0, 0.0, 1.0)));
     }
 
     #[test]
@@ -1529,7 +1552,7 @@ mod tests {
             selection: None,
             source_picker: false,
             source_scroll: 0,
-            art: Some((1, Vec::new(), Some(tint))),
+            art: Some((images::Image { key: 1, bytes: Arc::from([]) }, Some(tint))),
             lyrics: Lyrics::Missing,
             show_lyrics: false,
             plain_scroll: 0,
