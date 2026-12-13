@@ -7,6 +7,8 @@
 //! The collapsed notch shows a live activity (art, title, audio bars) while
 //! something plays.
 
+mod sessions;
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -23,7 +25,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProps,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlayStatus, MediaPropertiesChangedEventArgs,
-    PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
 
@@ -32,6 +34,7 @@ use crate::http;
 use crate::pages::{Activity, Host, Mouse, Page};
 use crate::theme;
 use crate::worker::{self, Waker};
+use sessions::{SessionId, Sessions, Source};
 
 /// Collapsed notch width while the media activity is shown.
 const ACTIVITY_W: f32 = 230.0;
@@ -92,6 +95,7 @@ enum Lyrics {
 }
 
 struct Snapshot {
+    session: SessionId,
     key: u64,
     title: String,
     artist: String,
@@ -120,6 +124,7 @@ impl Snapshot {
 }
 
 enum Msg {
+    Sources { entries: Vec<Source>, selection: Option<SessionId> },
     Session(Option<Snapshot>),
     Art { key: u64, bytes: Vec<u8>, tint: Option<Color> },
     Lyrics { key: u64, lyrics: Lyrics },
@@ -127,15 +132,23 @@ enum Msg {
 
 enum Cmd {
     Refresh,
+    Select(Option<SessionId>),
+    Control(SessionId, Transport),
+}
+
+#[derive(Clone, Copy)]
+enum Transport {
     Toggle,
     Next,
     Prev,
 }
 
-fn track_key(title: &str, artist: &str) -> u64 {
+fn track_key(session: SessionId, title: &str, artist: &str, album: &str) -> u64 {
     let mut h = DefaultHasher::new();
+    session.hash(&mut h);
     title.hash(&mut h);
     artist.hash(&mut h);
+    album.hash(&mut h);
     h.finish()
 }
 
@@ -145,7 +158,7 @@ fn track_key(title: &str, artist: &str) -> u64 {
 
 struct Subscription {
     session: Session,
-    id: String,
+    id: SessionId,
     tokens: [Option<EventRegistrationToken>; 3],
 }
 
@@ -189,6 +202,9 @@ fn subscribe(session: &Session, tx: &Sender<Cmd>) -> [Option<EventRegistrationTo
 }
 
 struct WorkerState {
+    sessions: Sessions,
+    selection: Option<SessionId>,
+    sent_sources: (Vec<Source>, Option<SessionId>),
     sub: Option<Subscription>,
     key: Option<u64>,
     art_loaded: bool,
@@ -198,23 +214,19 @@ struct WorkerState {
 
 impl WorkerState {
     /// Keeps the session event subscriptions on the current session.
-    fn sync_subscription(&mut self, session: Option<&Session>, tx: &Sender<Cmd>) {
-        let id = session.and_then(|s| s.SourceAppUserModelId().ok()).map(|s| s.to_string_lossy());
-        let same = match (&self.sub, &id) {
-            (Some(sub), Some(id)) => &sub.id == id,
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return;
+    fn sync_subscription(&mut self, session: Option<(SessionId, &Session)>, tx: &Sender<Cmd>) -> bool {
+        if self.sub.as_ref().map(|sub| sub.id) == session.map(|(id, _)| id) {
+            return false;
         }
         if let Some(sub) = self.sub.take() {
             sub.remove();
         }
-        if let (Some(session), Some(id)) = (session, id) {
+        if let Some((id, session)) = session {
             let tokens = subscribe(session, tx);
             self.sub = Some(Subscription { session: session.clone(), id, tokens });
         }
+        self.key = None;
+        true
     }
 }
 
@@ -238,8 +250,18 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
             Ok(())
         }))
         .ok();
+    let tx = cmd_tx.clone();
+    let sessions_token = manager
+        .SessionsChanged(&TypedEventHandler::<Manager, SessionsChangedEventArgs>::new(move |_, _| {
+            let _ = tx.send(Cmd::Refresh);
+            Ok(())
+        }))
+        .ok();
 
     let mut state = WorkerState {
+        sessions: Sessions::default(),
+        selection: None,
+        sent_sources: Default::default(),
         sub: None,
         key: None,
         art_loaded: false,
@@ -247,6 +269,7 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         cache: Arc::new(Mutex::new(HashMap::new())),
     };
 
+    let _ = cmd_tx.send(Cmd::Refresh);
     loop {
         if shared.closed.load(Ordering::Relaxed) {
             break;
@@ -260,10 +283,32 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
         while let Ok(c) = cmd_rx.try_recv() {
             cmds.push(c);
         }
-        for cmd in cmds {
-            run_control(&manager, cmd);
+        state.sessions.refresh(&manager);
+        if state.selection.is_some_and(|id| !state.sessions.contains(id)) {
+            state.selection = None;
         }
-        if !refresh(&mut state, &manager, &cmd_tx, &out, &waker) {
+        for cmd in cmds {
+            match cmd {
+                Cmd::Select(id) => state.selection = id.filter(|id| state.sessions.contains(*id)),
+                Cmd::Control(id, transport) => {
+                    if let Some((active, session)) = state.sessions.active(state.selection) {
+                        if active == id {
+                            run_control(session, transport);
+                        }
+                    }
+                }
+                Cmd::Refresh => {}
+            }
+        }
+        let sources = (state.sessions.sources(), state.selection);
+        if sources != state.sent_sources {
+            if out.send(Msg::Sources { entries: sources.0.clone(), selection: sources.1 }).is_err() {
+                break;
+            }
+            state.sent_sources = sources;
+            waker.wake();
+        }
+        if !refresh(&mut state, &cmd_tx, &out, &waker) {
             break;
         }
     }
@@ -274,54 +319,51 @@ fn run_worker(cmd_rx: Receiver<Cmd>, cmd_tx: Sender<Cmd>, out: Sender<Msg>, shar
     if let Some(token) = manager_token {
         let _ = manager.RemoveCurrentSessionChanged(token);
     }
+    if let Some(token) = sessions_token {
+        let _ = manager.RemoveSessionsChanged(token);
+    }
 }
 
-fn run_control(manager: &Manager, cmd: Cmd) {
-    if matches!(cmd, Cmd::Refresh) {
-        return;
-    }
-    let Ok(session) = manager.GetCurrentSession() else { return };
+fn run_control(session: &Session, cmd: Transport) {
     match cmd {
-        Cmd::Toggle => {
+        Transport::Toggle => {
             if let Ok(op) = session.TryTogglePlayPauseAsync() {
                 let _ = op.get();
             }
         }
-        Cmd::Next => {
+        Transport::Next => {
             if let Ok(op) = session.TrySkipNextAsync() {
                 let _ = op.get();
             }
         }
-        Cmd::Prev => {
+        Transport::Prev => {
             if let Ok(op) = session.TrySkipPreviousAsync() {
                 let _ = op.get();
             }
         }
-        Cmd::Refresh => {}
     }
 }
 
 /// Reads the current session and sends updates. Returns false when the page is gone.
-fn refresh(state: &mut WorkerState, manager: &Manager, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
-    let session = manager.GetCurrentSession().ok();
-    state.sync_subscription(session.as_ref(), cmd_tx);
+fn refresh(state: &mut WorkerState, cmd_tx: &Sender<Cmd>, out: &Sender<Msg>, waker: &Waker) -> bool {
+    let session = state.sessions.active(state.selection).map(|(id, session)| (id, session.clone()));
+    let switched = state.sync_subscription(session.as_ref().map(|(id, session)| (*id, session)), cmd_tx);
 
-    let Some(session) = session else {
+    let Some((session_id, session)) = session else {
         state.key = None;
         let alive = out.send(Msg::Session(None)).is_ok();
         waker.wake();
         return alive;
     };
 
-    let props = match session.TryGetMediaPropertiesAsync().and_then(|op| op.get()) {
-        Ok(p) => p,
-        // Transient failure: keep whatever the page shows.
-        Err(_) => return true,
-    };
+    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok();
+    if props.is_none() && !switched && state.key.is_some() {
+        return true;
+    }
     let text = |r: windows::core::Result<windows::core::HSTRING>| r.map(|s| s.to_string_lossy()).unwrap_or_default();
-    let title = text(props.Title());
-    let artist = text(props.Artist());
-    let album = text(props.AlbumTitle());
+    let title = props.as_ref().map(|p| text(p.Title())).unwrap_or_default();
+    let artist = props.as_ref().map(|p| text(p.Artist())).unwrap_or_default();
+    let album = props.as_ref().map(|p| text(p.AlbumTitle())).unwrap_or_default();
     let source = session.SourceAppUserModelId().map(|s| s.to_string_lossy()).unwrap_or_default();
     let playing = session
         .GetPlaybackInfo()
@@ -329,10 +371,11 @@ fn refresh(state: &mut WorkerState, manager: &Manager, cmd_tx: &Sender<Cmd>, out
         .map(|s| s == PlayStatus::Playing)
         .unwrap_or(false);
     let (position, duration) = read_timeline(&session, playing);
-    let key = track_key(&title, &artist);
+    let key = track_key(session_id, &title, &artist, &album);
     let new_track = state.key != Some(key);
 
     let snapshot = Snapshot {
+        session: session_id,
         key,
         title: title.clone(),
         artist: artist.clone(),
@@ -356,7 +399,7 @@ fn refresh(state: &mut WorkerState, manager: &Manager, cmd_tx: &Sender<Cmd>, out
 
     if !state.art_loaded && state.art_tries < MAX_ART_TRIES {
         state.art_tries += 1;
-        if let Some(bytes) = read_thumbnail(&props) {
+        if let Some(bytes) = props.as_ref().and_then(read_thumbnail) {
             state.art_loaded = true;
             let tint = art_tint(&bytes).ok().flatten().map(pill_shade);
             if out.send(Msg::Art { key, bytes, tint }).is_err() {
@@ -663,6 +706,8 @@ fn parse_timestamp(s: &str) -> Option<f32> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    SourcePicker,
+    Source(Option<SessionId>),
     Art,
     Prev,
     Play,
@@ -671,6 +716,7 @@ enum Hit {
 }
 
 struct Layout {
+    source: Rect,
     art: Rect,
     title: Rect,
     artist: Rect,
@@ -686,12 +732,13 @@ struct Layout {
 }
 
 fn layout(area: Rect) -> Layout {
-    let art = Rect::new(area.x, area.y + 12.0, 64.0, 64.0);
+    let art = Rect::new(area.x, area.y + 21.0, 64.0, 64.0);
     let body = Rect::new(area.x + 76.0, area.y, (area.w - 76.0).max(0.0), area.h);
     let row = Rect::new(body.x, area.y + 60.0, body.w, 24.0);
     let cx = body.x + (body.w - 52.0).max(0.0) / 2.0;
     let button = |center: f32| Rect::new(center - 13.0, row.y, 26.0, 24.0);
     Layout {
+        source: Rect::new(area.x, area.y, 64.0, 17.0),
         art,
         title: Rect::new(body.x, area.y + 2.0, body.w, 18.0),
         artist: Rect::new(body.x, area.y + 20.0, body.w, 16.0),
@@ -739,6 +786,10 @@ pub struct MediaPage {
     cmd_tx: Sender<Cmd>,
     shared: Arc<Shared>,
     snap: Option<Snapshot>,
+    sources: Vec<Source>,
+    selection: Option<SessionId>,
+    source_picker: bool,
+    source_scroll: usize,
     art: Option<(u64, Vec<u8>, Option<Color>)>,
     lyrics: Lyrics,
     show_lyrics: bool,
@@ -783,6 +834,10 @@ impl MediaPage {
             cmd_tx,
             shared,
             snap: None,
+            sources: Vec::new(),
+            selection: None,
+            source_picker: false,
+            source_scroll: 0,
             art: None,
             lyrics: Lyrics::Loading,
             show_lyrics: false,
@@ -845,11 +900,15 @@ impl MediaPage {
     }
 
     fn hit(&self, p: Point, area: Rect) -> Option<Hit> {
-        if !self.has_track() {
-            return None;
-        }
         let l = layout(area);
-        if l.pill.contains(p) {
+        if self.source_picker {
+            return self.source_rows(area).find(|(_, row)| row.contains(p)).map(|(id, _)| Hit::Source(id));
+        }
+        if !self.sources.is_empty() && l.source.contains(p) {
+            Some(Hit::SourcePicker)
+        } else if self.snap.is_none() {
+            None
+        } else if l.pill.contains(p) {
             Some(Hit::LyricsToggle)
         } else if l.play.contains(p) {
             Some(Hit::Play)
@@ -880,18 +939,42 @@ impl MediaPage {
         }
     }
 
-    /// Flips the play state immediately; the next snapshot corrects it if needed.
-    fn toggle_optimistic(&mut self) {
-        let Some(s) = self.snap.as_mut() else { return };
-        s.position = s.position_now();
-        s.sampled = Instant::now();
-        s.playing = !s.playing;
-        if s.playing {
-            self.paused_since = None;
-        } else {
-            self.paused_since = Some(Instant::now());
+    fn control(&self, transport: Transport) -> bool {
+        self.snap.as_ref().is_some_and(|s| self.cmd_tx.send(Cmd::Control(s.session, transport)).is_ok())
+    }
+
+    const SOURCE_VISIBLE: usize = 4;
+
+    fn source_rows(&self, area: Rect) -> impl Iterator<Item = (Option<SessionId>, Rect)> + '_ {
+        let height = area.h / (Self::SOURCE_VISIBLE + 1) as f32;
+        std::iter::once(None).chain(self.sources.iter().skip(self.source_scroll).take(Self::SOURCE_VISIBLE).map(|entry| Some(entry.id)))
+            .enumerate().map(move |(index, id)| (id, Rect::new(area.x, area.y + index as f32 * height, area.w, height)))
+    }
+
+    fn draw_sources(&self, ctx: &mut DrawCtx, area: Rect) {
+        for (id, row) in self.source_rows(area) {
+            let selected = self.selection == id;
+            let hovered = self.hover == Some(Hit::Source(id));
+            if selected || hovered {
+                ctx.fill_rect(row, 5.0, if hovered { theme::CARD_HOVER } else { theme::CARD });
+            }
+            let label = if let Some(id) = id {
+                let Some(source) = self.sources.iter().find(|source| source.id == id) else { continue };
+                let duplicates = self.sources.iter().filter(|other| other.label == source.label);
+                if duplicates.clone().count() > 1 {
+                    let index = duplicates.filter(|other| other.id < id).count() + 1;
+                    format!("{} ({index})", source.label)
+                } else {
+                    source.label.clone()
+                }
+            } else {
+                "Automatic · follows Windows".into()
+            };
+            ctx.text(&label, row.inset(8.0, 0.0), TextStyle::new(11.0, Weight::Medium, theme::TEXT));
+            if selected {
+                ctx.text("✓", row.inset(8.0, 0.0), TextStyle::new(11.0, Weight::Bold, theme::TEXT).align(Align::Right));
+            }
         }
-        self.shared.playing.store(s.playing, Ordering::Relaxed);
     }
 
     /// Album art (or a placeholder) in `r` with rounded corners.
@@ -984,7 +1067,8 @@ fn fmt_time(secs: f32) -> String {
 /// "Spotify.exe" / "Pkg_x!App" -> readable app name.
 fn source_label(id: &str) -> String {
     let name = id.rsplit('!').next().unwrap_or(id);
-    name.strip_suffix(".exe").unwrap_or(name).to_string()
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    if name.is_empty() { "Media app".into() } else { name.into() }
 }
 
 impl Page for MediaPage {
@@ -996,6 +1080,13 @@ impl Page for MediaPage {
         let mut redraw = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Sources { entries, selection } => {
+                    self.sources = entries;
+                    self.selection = selection;
+                    self.source_picker &= !self.sources.is_empty();
+                    self.source_scroll = self.source_scroll.min(self.sources.len().saturating_sub(Self::SOURCE_VISIBLE));
+                    redraw = true;
+                }
                 Msg::Session(s) => redraw |= self.apply_session(s),
                 Msg::Art { key, bytes, tint } => {
                     if self.snap.as_ref().is_some_and(|s| s.key == key) {
@@ -1021,8 +1112,19 @@ impl Page for MediaPage {
 
     fn draw(&mut self, ctx: &mut DrawCtx, area: Rect) {
         self.shared.touch();
+        if self.source_picker {
+            self.draw_sources(ctx, area);
+            return;
+        }
+        let l = layout(area);
+        if !self.sources.is_empty() {
+            let bg = if self.hover == Some(Hit::SourcePicker) { theme::CARD_HOVER } else { theme::CARD };
+            ctx.fill_rect(l.source, 8.0, bg);
+            let label = if self.selection.is_none() { "Auto ▾" } else { "Source ▾" };
+            ctx.text(label, l.source, TextStyle::new(10.0, Weight::Semibold, theme::TEXT).align(Align::Center));
+        }
         let s = match &self.snap {
-            Some(s) if self.has_track() => s,
+            Some(s) => s,
             _ => {
                 ctx.text(GLYPH_MUSIC, Rect::new(area.x, area.y + 14.0, area.w, 30.0), TextStyle::icon(24.0, theme::TEXT_FAINT));
                 ctx.text(
@@ -1033,7 +1135,6 @@ impl Page for MediaPage {
                 return;
             }
         };
-        let l = layout(area);
         let pos = s.position_now();
 
         // Art; hover hint for the lyrics toggle.
@@ -1101,27 +1202,37 @@ impl Page for MediaPage {
                 changed
             }
             Mouse::Leave => self.hover.take().is_some(),
-            Mouse::Down(p) | Mouse::DoubleClick(p) => match self.hit(p, area) {
+            Mouse::Down(p) => match self.hit(p, area) {
+                Some(Hit::SourcePicker) => {
+                    self.source_picker = true;
+                    self.hover = None;
+                    let index = self.sources.iter().position(|source| Some(source.id) == self.selection).unwrap_or(0);
+                    self.source_scroll = index.min(self.sources.len().saturating_sub(Self::SOURCE_VISIBLE));
+                    true
+                }
+                Some(Hit::Source(id)) => {
+                    let _ = self.cmd_tx.send(Cmd::Select(id));
+                    self.source_picker = false;
+                    self.hover = None;
+                    true
+                }
                 Some(Hit::Art) | Some(Hit::LyricsToggle) => {
                     self.show_lyrics = !self.show_lyrics;
                     true
                 }
-                Some(Hit::Play) => {
-                    let _ = self.cmd_tx.send(Cmd::Toggle);
-                    self.toggle_optimistic();
-                    true
-                }
-                Some(Hit::Prev) => {
-                    let _ = self.cmd_tx.send(Cmd::Prev);
-                    true
-                }
-                Some(Hit::Next) => {
-                    let _ = self.cmd_tx.send(Cmd::Next);
-                    true
-                }
-                None => false,
+                Some(Hit::Play) => self.control(Transport::Toggle),
+                Some(Hit::Prev) => self.control(Transport::Prev),
+                Some(Hit::Next) => self.control(Transport::Next),
+                None => std::mem::take(&mut self.source_picker),
             },
             Mouse::Wheel(p, delta) => {
+                if self.source_picker && area.contains(p) {
+                    let before = self.source_scroll;
+                    let max = self.sources.len().saturating_sub(Self::SOURCE_VISIBLE);
+                    self.source_scroll = (before as i32 - delta.signum() as i32).clamp(0, max as i32) as usize;
+                    self.hover = self.hit(p, area);
+                    return self.source_scroll != before;
+                }
                 if !self.show_lyrics || !area.contains(p) {
                     return false;
                 }
@@ -1134,7 +1245,7 @@ impl Page for MediaPage {
                 }
                 false
             }
-            Mouse::Up(_) => false,
+            Mouse::Up(_) | Mouse::DoubleClick(_) => false,
         }
     }
 
@@ -1262,23 +1373,13 @@ impl Page for MediaPage {
                 }
             }
             Mouse::Leave => self.hover.take().is_some().then_some(true),
-            Mouse::Down(p) | Mouse::DoubleClick(p) => match self.card_hit(p, area) {
-                Some(Hit::Play) => {
-                    let _ = self.cmd_tx.send(Cmd::Toggle);
-                    self.toggle_optimistic();
-                    Some(true)
-                }
-                Some(Hit::Prev) => {
-                    let _ = self.cmd_tx.send(Cmd::Prev);
-                    Some(true)
-                }
-                Some(Hit::Next) => {
-                    let _ = self.cmd_tx.send(Cmd::Next);
-                    Some(true)
-                }
+            Mouse::Down(p) => match self.card_hit(p, area) {
+                Some(Hit::Play) => Some(self.control(Transport::Toggle)),
+                Some(Hit::Prev) => Some(self.control(Transport::Prev)),
+                Some(Hit::Next) => Some(self.control(Transport::Next)),
                 _ => None,
             },
-            Mouse::Up(_) | Mouse::Wheel(_, _) => None,
+            Mouse::Up(_) | Mouse::Wheel(_, _) | Mouse::DoubleClick(_) => None,
         }
     }
 }
@@ -1322,6 +1423,7 @@ mod tests {
                 closed: AtomicBool::new(false),
             }),
             snap: Some(Snapshot {
+                session: 1,
                 key: 1,
                 title: "Track".to_string(),
                 artist: String::new(),
@@ -1332,6 +1434,10 @@ mod tests {
                 duration: 60.0,
                 sampled: now,
             }),
+            sources: Vec::new(),
+            selection: None,
+            source_picker: false,
+            source_scroll: 0,
             art: Some((1, Vec::new(), Some(tint))),
             lyrics: Lyrics::Missing,
             show_lyrics: false,
