@@ -29,6 +29,8 @@ cargo test --locked
 
 MARS stores settings in `%APPDATA%\MARS` and machine-local data in `%LOCALAPPDATA%\MARS`.
 
+See the [v0.2.0 performance measurements](docs/performance.md) for the startup and resource-use test conditions.
+
 ## Smart Media
 
 Open **Media** from the island and click **Auto** to choose a playback session. Select **Automatic** to follow Windows again. If the selected session closes, MARS returns to automatic selection. The Media page enables play/pause, previous, next, stop, seeking, shuffle, and repeat as each session exposes them. Drag the progress handle to seek.

@@ -1,6 +1,6 @@
 ; MARS installer (Inno Setup 6)
 ; Build: iscc installer\mars.iss   (expects dist\mars.exe to exist)
-; Version comes from the MARS_VERSION environment variable, falls back to 0.1.0.
+; The MARS_VERSION environment variable overrides the fallback version below.
 
 #define AppVersion GetEnv("MARS_VERSION")
 #if AppVersion == ""
