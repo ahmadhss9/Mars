@@ -69,7 +69,7 @@ Run-Installer $uninstaller.FullName 'uninstall.log' $quiet
 Check-Settings
 if (Test-Path -LiteralPath $app) { throw 'Uninstall left mars.exe behind.' }
 if (Get-ItemProperty -LiteralPath $registry -Name MARS -ErrorAction SilentlyContinue) {
-    throw 'Uninstall did not remove this installation’s startup entry.'
+    throw 'Uninstall did not remove the startup entry for the installed executable.'
 }
 Remove-Item -LiteralPath $settings
 $mode = if ($previousPath) { 'Upgrade' } else { 'Clean install' }

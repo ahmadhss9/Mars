@@ -74,13 +74,30 @@ jobs:
           & $iscc.FullName installer\mars.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check out workflow revision for installer validation
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: target/release-validation
+          sparse-checkout: tools/test-installer.ps1
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Verify installer and settings preservation
+        env:
+          WORKFLOW_EVENT: ${{ github.event_name }}
         run: |
+          $script = if ($env:WORKFLOW_EVENT -eq 'workflow_dispatch') {
+            './target/release-validation/tools/test-installer.ps1'
+          } else {
+            './tools/test-installer.ps1'
+          }
           $arguments = @{
             Installer = "dist/MARS-Setup-$env:MARS_VERSION.exe"
             Portable = 'dist/mars.exe'
           }
-          ./tools/test-installer.ps1 @arguments
+          & $script @arguments
           if ($env:MARS_VERSION -eq '0.2.0') {
             $fixture = Join-Path $env:RUNNER_TEMP 'MARS-Setup-0.1.0.exe'
             Invoke-WebRequest -Uri 'https://github.com/ahmadhss9/Mars/releases/download/v0.1.0/MARS-Setup-0.1.0.exe' -OutFile $fixture
@@ -88,7 +105,7 @@ jobs:
               throw 'The v0.1.0 upgrade fixture has an unexpected checksum.'
             }
             $arguments.PreviousInstaller = $fixture
-            ./tools/test-installer.ps1 @arguments
+            & $script @arguments
           }
 
       - name: Compute checksums
