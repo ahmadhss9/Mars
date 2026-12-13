@@ -131,12 +131,37 @@ impl Policy {
     }
 }
 
+pub(super) fn browser_app(id: &str) -> Option<(&'static str, &'static str)> {
+    let id = id.to_ascii_lowercase();
+    if id == "msedge" || id.starts_with("msedge.") || id.starts_with("microsoft.microsoftedge_") {
+        Some(("MSEdge", "Microsoft Edge"))
+    } else if id == "chrome" || id.starts_with("chrome.") {
+        Some(("Chrome", "Google Chrome"))
+    } else {
+        None
+    }
+}
+
 fn app_identity(id: &HSTRING) -> (String, Option<images::Image>) {
     let app_id = id.to_string_lossy();
-    if app_id.is_empty() || app_id.contains(['\\', '/']) {
-        return (source_label(&app_id), None);
+    let (mut name, mut icon) = if app_id.is_empty() || app_id.contains(['\\', '/']) {
+        (None, None)
+    } else {
+        registered_identity(id)
+    };
+    // Chromium uses per-site/profile IDs for web apps. Use the browser's registered icon
+    // when that more specific identity has no entry in the Windows Apps folder.
+    if let Some((canonical, _)) = browser_app(&app_id) {
+        if icon.is_none() && !app_id.eq_ignore_ascii_case(canonical) {
+            let (fallback_name, fallback_icon) = registered_identity(&HSTRING::from(canonical));
+            name = name.or(fallback_name);
+            icon = fallback_icon;
+        }
     }
+    (name.unwrap_or_else(|| source_label(&app_id)), icon)
+}
 
+fn registered_identity(id: &HSTRING) -> (Option<String>, Option<images::Image>) {
     let display = AppInfo::GetFromAppUserModelId(id).and_then(|app| app.DisplayInfo()).ok();
     let mut name = display.as_ref().and_then(|info| info.DisplayName().ok()).map(|value| value.to_string_lossy());
     let mut icon = display.as_ref()
@@ -164,7 +189,7 @@ fn app_identity(id: &HSTRING) -> (String, Option<images::Image>) {
         }
     }
 
-    (name.filter(|name| !name.is_empty()).unwrap_or_else(|| source_label(&app_id)), icon)
+    (name.filter(|name| !name.is_empty()), icon)
 }
 
 #[cfg(test)]
@@ -177,5 +202,13 @@ mod tests {
         assert!(policy.excludes("Spotify.exe", "Spotify"));
         assert!(policy.excludes("Chrome.App.123", "Chrome"));
         assert!(!policy.excludes("MSEdge", "Microsoft Edge"));
+    }
+
+    #[test]
+    fn names_profile_specific_browser_sessions() {
+        use super::source_label;
+        assert_eq!(source_label("MSEdge.127.0.0.1_/.edgeprofile.Default"), "Microsoft Edge");
+        assert_eq!(source_label("Chrome._crx_local/profile.Default"), "Google Chrome");
+        assert_eq!(source_label(r"C:\Apps\Spotify.exe"), "Spotify");
     }
 }

@@ -34,7 +34,7 @@ use crate::http;
 use crate::pages::{Activity, Host, Mouse, Page};
 use crate::theme;
 use crate::worker::{self, Waker};
-use sessions::{SessionId, Sessions, Source};
+use sessions::{browser_app, SessionId, Sessions, Source};
 use transport::{Playback, SeekBounds, Transport};
 
 /// Collapsed notch width while the media activity is shown.
@@ -1119,13 +1119,15 @@ fn fmt_time(secs: f32) -> String {
 
 /// "Spotify.exe" / "Pkg_x!App" -> readable app name.
 fn source_label(id: &str) -> String {
+    if let Some((_, name)) = browser_app(id) {
+        return name.into();
+    }
     let filename = id.rsplit(['\\', '/']).next().unwrap_or(id);
     let name = filename.split('!').next().unwrap_or(filename);
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("microsoft.zunemusic_") || lower == "wmplayer.exe" { return "Windows Media Player".into(); }
     if lower.starts_with("spotify") { return "Spotify".into(); }
-    if lower.starts_with("chrome") { return "Google Chrome".into(); }
-    if lower.starts_with("msedge") || lower.starts_with("microsoft.microsoftedge_") { return "Microsoft Edge".into(); }
+    if let Some((_, name)) = browser_app(name) { return name.into(); }
     if lower == "vlc.exe" { return "VLC media player".into(); }
     let name = name.strip_suffix(".exe").unwrap_or(name);
     if name.is_empty() { "Media app".into() } else { name.into() }
