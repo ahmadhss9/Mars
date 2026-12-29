@@ -24,14 +24,10 @@ const GREET_WRITE_SECS: f32 = 1.6;
 const GREET_HOLD_SECS: f32 = 1.0;
 const GREET_FADE_SECS: f32 = 0.5;
 const GREET_TOTAL_SECS: f32 = GREET_WRITE_SECS + GREET_HOLD_SECS + GREET_FADE_SECS;
-/// While sleeping the hand waves for the first `HAND_WAVE_SECS` of every cycle.
-const HAND_CYCLE_SECS: f32 = 4.0;
-const HAND_WAVE_SECS: f32 = 1.8;
-const HAND_POP_IN_SECS: f32 = 0.25;
-const HAND_POP_OUT_SECS: f32 = 0.2;
-/// Swings per second and peak angle (degrees) of the wave.
-const HAND_WAVE_HZ: f32 = 2.6;
-const HAND_WAVE_DEG: f32 = 20.0;
+const WAVE_CYCLE_SECS: f32 = 5.0;
+const WAVE_RAISE_SECS: f32 = 0.42;
+const WAVE_SWING_SECS: f32 = 1.45;
+const WAVE_LOWER_SECS: f32 = 0.48;
 
 /// Blink length and random gap between blinks.
 const BLINK_SECS: f32 = 0.15;
@@ -120,7 +116,7 @@ impl Mascot {
         self.time = (self.time + dt) % 3600.0;
         self.timer += dt;
         if self.mood == Mood::Sleeping && self.timer > 3600.0 {
-            self.timer %= HAND_CYCLE_SECS;
+            self.timer %= WAVE_CYCLE_SECS;
         }
 
         // User input = idle time restarted (dropped since the last call) or is tiny.
@@ -416,31 +412,34 @@ impl Mascot {
 
     /// Draws a small cartoon glove beside the eyes.
     fn draw_hand(&self, ctx: &mut DrawCtx, cx: f32, cy: f32, vis: f32) {
-        let phase = self.timer.rem_euclid(HAND_CYCLE_SECS);
-        if phase >= HAND_WAVE_SECS {
-            return;
-        }
-
-        // Pop in with a little overshoot (back-out), pop out linearly at the end.
-        const BACK_C1: f32 = 1.701_58;
-        let x = (phase / HAND_POP_IN_SECS).clamp(0.0, 1.0) - 1.0;
-        let pop_in = 1.0 + (BACK_C1 + 1.0) * x * x * x + BACK_C1 * x * x;
-        let pop_out = ((HAND_WAVE_SECS - phase) / HAND_POP_OUT_SECS).clamp(0.0, 1.0);
-        let scale = pop_in.min(pop_out);
-        if scale < 0.01 {
+        let (lift, sway) = wave_pose(self.timer);
+        let alpha = vis * lift;
+        if alpha < 0.01 {
             return;
         }
 
         let shoulder = Point { x: cx + 14.0, y: cy + 7.5 };
-        let elbow = Point { x: cx + 23.0, y: cy + 8.0 };
-        let pivot = Point { x: cx + 29.0, y: cy + 3.0 };
-        draw_sleeve(ctx, shoulder, elbow, pivot, vis * scale);
-        let angle = HAND_WAVE_DEG * (2.0 * PI * HAND_WAVE_HZ * phase).sin();
-
-        ctx.set_transform_rotated(scale, angle, pivot, Point { x: 0.0, y: 0.0 });
-        draw_glove(ctx, pivot, vis);
+        let elbow = Point { x: cx + 22.0 + 1.2 * lift + 0.6 * sway, y: cy + 8.4 - 0.8 * lift };
+        let wrist = Point { x: cx + 26.0 + 3.0 * lift + 2.2 * sway, y: cy + 6.5 - 4.0 * lift };
+        let angle = 36.0 - 28.0 * lift + 20.0 * sway;
+        draw_sleeve(ctx, shoulder, elbow, wrist, alpha);
+        ctx.set_transform_rotated(1.0, angle, wrist, Point::default());
+        draw_glove(ctx, wrist, alpha);
         ctx.reset_transform();
     }
+}
+
+/// Raise, make two swings with a softer first and last beat, then lower.
+fn wave_pose(time: f32) -> (f32, f32) {
+    let phase = time.rem_euclid(WAVE_CYCLE_SECS);
+    let settle_at = WAVE_RAISE_SECS + WAVE_SWING_SECS;
+    let lift = (phase / WAVE_RAISE_SECS)
+        .min((settle_at + WAVE_LOWER_SECS - phase) / WAVE_LOWER_SECS)
+        .clamp(0.0, 1.0);
+    let lift = lift * lift * (3.0 - 2.0 * lift);
+    let swing = ((phase - WAVE_RAISE_SECS) / WAVE_SWING_SECS).clamp(0.0, 1.0);
+    let sway = (4.0 * PI * swing).sin() * (PI * swing).sin();
+    (lift, sway)
 }
 
 /// A rounded segment forms the finger tips and keeps the joints from looking square.
