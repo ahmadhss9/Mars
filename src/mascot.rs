@@ -1,7 +1,7 @@
 //! The notch mascot: after the user has been idle for a while the collapsed
 //! notch shows a little character (colored glow, two eyes, a waving hand)
 //! instead of the clock. It first writes "Hello" in handwriting, then the
-//! eyes appear; while asleep a 3D waving-hand emoji pops up and waves.
+//! eyes appear, followed by a cartoon glove beside the face.
 //!
 //! Moods: Greeting ("Hello") -> LookingAround -> Sleeping (waves) ->
 //! Waking (on input, looks at the cursor) -> Hidden.
@@ -10,8 +10,8 @@ use ada_core::anim::Spring;
 use ada_core::gfx::{Color, DrawCtx, Point, Rect, TextStyle};
 use std::f32::consts::PI;
 
-/// Fluent Emoji 3D "waving hand" (MIT), 96x96 RGBA.
-const HAND_PNG: &[u8] = include_bytes!("../assets/waving_hand_96.png");
+const GLOVE_OUTLINE: Color = Color::rgba(0.27, 0.12, 0.20, 1.0);
+const GLOVE_FILL: Color = Color::rgba(1.0, 0.93, 0.85, 1.0);
 
 /// Idle time (ms) before the mascot shows up.
 const IDLE_TRIGGER_MS: u32 = 15_000;
@@ -32,9 +32,7 @@ const HAND_POP_OUT_SECS: f32 = 0.2;
 /// Swings per second and peak angle (degrees) of the wave.
 const HAND_WAVE_HZ: f32 = 2.6;
 const HAND_WAVE_DEG: f32 = 20.0;
-/// Emoji size and offset of its left edge from the notch center (DIPs).
-const HAND_SIZE: f32 = 17.0;
-const HAND_DX: f32 = 19.0;
+
 /// Blink length and random gap between blinks.
 const BLINK_SECS: f32 = 0.15;
 const BLINK_GAP_MIN: f32 = 1.8;
@@ -416,7 +414,7 @@ impl Mascot {
         }
     }
 
-    /// Fluent 3D waving-hand emoji right of the eyes, popping in and waving while sleeping.
+    /// Draws a small cartoon glove beside the eyes.
     fn draw_hand(&self, ctx: &mut DrawCtx, cx: f32, cy: f32, vis: f32) {
         let phase = self.timer.rem_euclid(HAND_CYCLE_SECS);
         if phase >= HAND_WAVE_SECS {
@@ -433,14 +431,40 @@ impl Mascot {
             return;
         }
 
-        let left = cx + HAND_DX;
-        let top = cy - HAND_SIZE / 2.0;
-        // The wrist is the emoji's bottom-left area.
-        let pivot = Point { x: left + 0.30 * HAND_SIZE, y: top + 0.85 * HAND_SIZE };
+        let pivot = Point { x: cx + 28.0, y: cy + 3.0 };
         let angle = HAND_WAVE_DEG * (2.0 * PI * HAND_WAVE_HZ * phase).sin();
 
         ctx.set_transform_rotated(scale, angle, pivot, Point { x: 0.0, y: 0.0 });
-        ctx.image(HAND_PNG, Rect::new(left, top, HAND_SIZE, HAND_SIZE), vis);
+        draw_glove(ctx, pivot, vis);
         ctx.reset_transform();
     }
+}
+
+/// A rounded segment forms the finger tips and keeps the joints from looking square.
+fn rounded_segment(ctx: &mut DrawCtx, from: Point, to: Point, width: f32, color: Color) {
+    ctx.line(from, to, color, width);
+    ctx.fill_circle(from, width / 2.0, color);
+    ctx.fill_circle(to, width / 2.0, color);
+}
+
+fn draw_glove(ctx: &mut DrawCtx, wrist: Point, vis: f32) {
+    let point = |x, y| Point { x: wrist.x + x, y: wrist.y + y };
+    let fingers = [
+        (point(-3.8, -3.0), point(-4.4, -8.3)),
+        (point(-1.3, -5.0), point(-1.6, -11.0)),
+        (point(1.2, -5.0), point(1.3, -10.4)),
+        (point(3.6, -3.8), point(4.0, -8.1)),
+        (point(-3.5, -2.8), point(-6.5, -5.4)),
+    ];
+    let outline = GLOVE_OUTLINE.with_alpha(vis);
+    let fill = GLOVE_FILL.with_alpha(vis);
+    for (base, tip) in fingers {
+        rounded_segment(ctx, base, tip, 3.4, outline);
+    }
+    ctx.fill_rect(Rect::new(wrist.x - 5.3, wrist.y - 7.0, 10.7, 8.4), 3.8, outline);
+    for (base, tip) in fingers {
+        rounded_segment(ctx, base, tip, 2.15, fill);
+    }
+    ctx.fill_rect(Rect::new(wrist.x - 4.6, wrist.y - 6.0, 9.3, 6.65), 3.1, fill);
+    ctx.line(point(-2.9, -2.3), point(-1.2, -1.3), outline.with_alpha(0.36 * vis), 0.85);
 }
