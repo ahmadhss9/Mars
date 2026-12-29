@@ -1,9 +1,9 @@
 //! The notch mascot: after the user has been idle for a while the collapsed
 //! notch shows a little character (colored glow, two eyes, a waving hand)
-//! instead of the clock. It first writes "Merhaba" in handwriting, then the
+//! instead of the clock. It first writes "Hello" in handwriting, then the
 //! eyes appear; while asleep a 3D waving-hand emoji pops up and waves.
 //!
-//! Moods: Greeting ("Merhaba") -> LookingAround -> Sleeping (waves) ->
+//! Moods: Greeting ("Hello") -> LookingAround -> Sleeping (waves) ->
 //! Waking (on input, looks at the cursor) -> Hidden.
 
 use ada_core::anim::Spring;
@@ -19,7 +19,7 @@ const IDLE_TRIGGER_MS: u32 = 15_000;
 const LOOK_SECS: f32 = 5.5;
 /// How long the "user is back" reaction lasts.
 const WAKE_SECS: f32 = 5.2;
-/// Greeting: "Merhaba" is written out, held, then faded away.
+/// Greeting: "Hello" is written out, held, then faded away.
 const GREET_WRITE_SECS: f32 = 1.6;
 const GREET_HOLD_SECS: f32 = 1.0;
 const GREET_FADE_SECS: f32 = 0.5;
@@ -389,7 +389,7 @@ impl Mascot {
         }
     }
 
-    /// "Merhaba" written out in handwriting (left to right, like a pen), held, then faded.
+    /// "Hello" written out in handwriting (left to right, like a pen), held, then faded.
     fn draw_greeting(&self, ctx: &mut DrawCtx, center: Point, vis: f32) {
         let t = self.timer;
         let write = (t / GREET_WRITE_SECS).clamp(0.0, 1.0);
@@ -401,12 +401,12 @@ impl Mascot {
         }
 
         let style = TextStyle::script(15.0, Color::rgba(1.0, 1.0, 1.0, alpha));
-        let w = ctx.measure_text("Merhaba", &style) + 4.0;
+        let w = ctx.measure_text("Hello", &style) + 4.0;
         let rect = Rect::new(center.x - w / 2.0, center.y - 12.0, w, 24.0);
         // The clip grows from slightly left of the text to slightly right of it.
         let edge = reveal * (w + 4.0);
         ctx.push_clip(Rect::new(rect.x - 2.0, rect.y - 4.0, edge, rect.h + 8.0));
-        ctx.text("Merhaba", rect, style);
+        ctx.text("Hello", rect, style);
         ctx.pop_clip();
 
         // Tiny bright pen dot at the writing edge.

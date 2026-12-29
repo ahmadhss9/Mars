@@ -2431,7 +2431,7 @@ pub fn run() -> Result<()> {
                 icon: "\u{1F44B}".to_string(),
                 emoji: true,
                 accent: theme::BLUE,
-                title: "Merhaba!".to_string(),
+                title: "Hello!".to_string(),
                 body: "This is a sample peek from MARS".to_string(),
                 seconds: 4.0,
             });
