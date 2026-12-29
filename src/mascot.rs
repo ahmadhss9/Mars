@@ -206,7 +206,7 @@ impl Mascot {
         }
 
         if self.mood == Mood::Sleeping {
-            self.draw_hand(ctx, cx, cy, vis);
+            self.draw_hand(ctx, notch, Point { x: cx, y: cy }, vis);
         }
         ctx.pop_clip();
     }
@@ -411,19 +411,21 @@ impl Mascot {
     }
 
     /// Draws a small cartoon glove beside the eyes.
-    fn draw_hand(&self, ctx: &mut DrawCtx, cx: f32, cy: f32, vis: f32) {
+    fn draw_hand(&self, ctx: &mut DrawCtx, notch: Rect, face: Point, vis: f32) {
         let (lift, sway) = wave_pose(self.timer);
         let alpha = vis * lift;
         if alpha < 0.01 {
             return;
         }
 
-        let shoulder = Point { x: cx + 14.0, y: cy + 7.5 };
-        let elbow = Point { x: cx + 22.0 + 1.2 * lift + 0.6 * sway, y: cy + 8.4 - 0.8 * lift };
-        let wrist = Point { x: cx + 26.0 + 3.0 * lift + 2.2 * sway, y: cy + 6.5 - 4.0 * lift };
+        let scale = (notch.h / 30.0).min(notch.w / 96.0).min(1.0);
+        let point = |x, y| Point { x: face.x + x * scale, y: face.y + y * scale };
+        let shoulder = point(14.0, 7.5);
+        let elbow = point(22.0 + 1.2 * lift + 0.6 * sway, 8.4 - 0.8 * lift);
+        let wrist = point(26.0 + 3.0 * lift + 2.2 * sway, 6.5 - 4.0 * lift);
         let angle = 36.0 - 28.0 * lift + 20.0 * sway;
-        draw_sleeve(ctx, shoulder, elbow, wrist, alpha);
-        ctx.set_transform_rotated(1.0, angle, wrist, Point::default());
+        draw_sleeve(ctx, shoulder, elbow, wrist, scale, alpha);
+        ctx.set_transform_rotated(scale, angle, wrist, Point::default());
         draw_glove(ctx, wrist, alpha);
         ctx.reset_transform();
     }
@@ -449,12 +451,12 @@ fn rounded_segment(ctx: &mut DrawCtx, from: Point, to: Point, width: f32, color:
     ctx.fill_circle(to, width / 2.0, color);
 }
 
-fn draw_sleeve(ctx: &mut DrawCtx, shoulder: Point, elbow: Point, wrist: Point, vis: f32) {
+fn draw_sleeve(ctx: &mut DrawCtx, shoulder: Point, elbow: Point, wrist: Point, scale: f32, vis: f32) {
     let edge = GLOVE_OUTLINE.with_alpha(vis);
     let sleeve = Color::rgba(0.87, 0.29, 0.40, vis);
     for (width, color) in [(6.2, edge), (4.5, sleeve)] {
-        rounded_segment(ctx, shoulder, elbow, width, color);
-        rounded_segment(ctx, elbow, wrist, width, color);
+        rounded_segment(ctx, shoulder, elbow, width * scale, color);
+        rounded_segment(ctx, elbow, wrist, width * scale, color);
     }
 }
 
