@@ -431,7 +431,10 @@ impl Mascot {
             return;
         }
 
-        let pivot = Point { x: cx + 28.0, y: cy + 3.0 };
+        let shoulder = Point { x: cx + 14.0, y: cy + 7.5 };
+        let elbow = Point { x: cx + 23.0, y: cy + 8.0 };
+        let pivot = Point { x: cx + 29.0, y: cy + 3.0 };
+        draw_sleeve(ctx, shoulder, elbow, pivot, vis * scale);
         let angle = HAND_WAVE_DEG * (2.0 * PI * HAND_WAVE_HZ * phase).sin();
 
         ctx.set_transform_rotated(scale, angle, pivot, Point { x: 0.0, y: 0.0 });
@@ -445,6 +448,15 @@ fn rounded_segment(ctx: &mut DrawCtx, from: Point, to: Point, width: f32, color:
     ctx.line(from, to, color, width);
     ctx.fill_circle(from, width / 2.0, color);
     ctx.fill_circle(to, width / 2.0, color);
+}
+
+fn draw_sleeve(ctx: &mut DrawCtx, shoulder: Point, elbow: Point, wrist: Point, vis: f32) {
+    let edge = GLOVE_OUTLINE.with_alpha(vis);
+    let sleeve = Color::rgba(0.87, 0.29, 0.40, vis);
+    for (width, color) in [(6.2, edge), (4.5, sleeve)] {
+        rounded_segment(ctx, shoulder, elbow, width, color);
+        rounded_segment(ctx, elbow, wrist, width, color);
+    }
 }
 
 fn draw_glove(ctx: &mut DrawCtx, wrist: Point, vis: f32) {
@@ -466,5 +478,8 @@ fn draw_glove(ctx: &mut DrawCtx, wrist: Point, vis: f32) {
         rounded_segment(ctx, base, tip, 2.15, fill);
     }
     ctx.fill_rect(Rect::new(wrist.x - 4.6, wrist.y - 6.0, 9.3, 6.65), 3.1, fill);
+    ctx.fill_rect(Rect::new(wrist.x - 3.1, wrist.y - 0.85, 6.2, 3.3), 1.25, outline);
+    ctx.fill_rect(Rect::new(wrist.x - 2.4, wrist.y - 0.27, 4.8, 2.15), 0.75,
+        Color::rgba(1.0, 0.53, 0.57, vis));
     ctx.line(point(-2.9, -2.3), point(-1.2, -1.3), outline.with_alpha(0.36 * vis), 0.85);
 }
