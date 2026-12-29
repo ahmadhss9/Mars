@@ -484,3 +484,23 @@ fn draw_glove(ctx: &mut DrawCtx, wrist: Point, vis: f32) {
         Color::rgba(1.0, 0.53, 0.57, vis));
     ctx.line(point(-2.9, -2.3), point(-1.2, -1.3), outline.with_alpha(0.36 * vis), 0.85);
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_raises_oscillates_lowers_and_rests() {
+        let (raising, _) = wave_pose(WAVE_RAISE_SECS / 2.0);
+        let (lifted, right) = wave_pose(WAVE_RAISE_SECS + WAVE_SWING_SECS / 8.0);
+        let (_, left) = wave_pose(WAVE_RAISE_SECS + WAVE_SWING_SECS * 3.0 / 8.0);
+        let (lowering, _) = wave_pose(WAVE_RAISE_SECS + WAVE_SWING_SECS + WAVE_LOWER_SECS / 2.0);
+        assert!((0.0..1.0).contains(&raising) && raising > 0.0);
+        assert_eq!(lifted, 1.0);
+        assert!(right > 0.0 && left < 0.0);
+        assert!(lowering > 0.0 && lowering < 1.0);
+        assert_eq!(wave_pose(3.0).0, 0.0);
+        assert_eq!(wave_pose(WAVE_CYCLE_SECS).0, 0.0);
+    }
+}
